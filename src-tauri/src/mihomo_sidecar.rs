@@ -225,6 +225,307 @@ fn make_node(protocol: &str, name: String, server: String, port: u16, outbound: 
   }
 }
 
+/// Clash/mihomo 订阅节点原样保存：outbound 就是 clash proxy 对象本身，
+/// 协议类型不限（anytls/wireguard/snell/ssr 等都保留），运行时直接喂给 mihomo。
+fn clash_proxy_to_node(obj: &Value, name_prefix: Option<&str>) -> Option<SubscriptionNode> {
+  let raw_type = obj.get("type").and_then(val_as_str)?.to_ascii_lowercase();
+  if raw_type.is_empty() {
+    return None;
+  }
+  // wireguard 等协议可能没有顶层 server/port，而是 peers[].endpoint
+  let peer = obj
+    .get("peers")
+    .and_then(|v| v.as_array())
+    .and_then(|arr| arr.first());
+  let endpoint = peer
+    .and_then(|p| p.get("endpoint"))
+    .and_then(val_as_str);
+  let (endpoint_server, endpoint_port) = match endpoint.as_deref() {
+    Some(ep) => match ep.rsplit_once(':') {
+      Some((host, port)) => (
+        Some(host.trim_matches(['[', ']']).to_string()),
+        port.trim().parse::<u16>().ok(),
+      ),
+      None => (Some(ep.trim_matches(['[', ']']).to_string()), None),
+    },
+    None => (None, None),
+  };
+  let server = obj
+    .get("server")
+    .and_then(val_as_str)
+    .map(|s| s.trim_matches(['[', ']']).to_string())
+    .filter(|s| !s.is_empty())
+    .or(endpoint_server)
+    .unwrap_or_default();
+  let port = obj
+    .get("port")
+    .and_then(val_as_u16)
+    .filter(|p| *p > 0)
+    .or(endpoint_port)
+    .unwrap_or(0);
+  let base_name = obj
+    .get("name")
+    .and_then(val_as_str)
+    .unwrap_or_else(|| {
+      if server.is_empty() {
+        format!("{raw_type} 节点")
+      } else if port > 0 {
+        format!("{server}:{port}")
+      } else {
+        server.clone()
+      }
+    });
+  let name = match name_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+    Some(prefix) => format!("{prefix}{base_name}"),
+    None => base_name,
+  };
+  let mut outbound = obj.clone();
+  if let Some(map) = outbound.as_object_mut() {
+    map.insert("name".to_string(), json!(name));
+    map.insert("type".to_string(), json!(raw_type));
+  } else {
+    return None;
+  }
+  Some(make_node(&raw_type, name, server, port, outbound))
+}
+
+/// 旧版已存的 sing-box 格式 outbound（server_port/tls 对象/transport 对象）
+/// 在运行时转换回 clash proxy；新格式（有 port 或 peers）原样返回。
+/// 转换不了返回 Err，调用方必须报错提示重新拉取订阅，禁止静默直连。
+pub fn normalize_node_proxy(node: &SubscriptionNode) -> Result<Value, String> {
+  let obj = &node.outbound;
+  let is_legacy = obj.get("server_port").is_some()
+    || obj.get("tls").is_some_and(|v| v.is_object())
+    || obj.get("transport").is_some_and(|v| v.is_object())
+    || obj.get("detour").is_some()
+    || obj.get("bind_interface").is_some()
+    || obj.get("domain_strategy").is_some();
+  if !is_legacy {
+    let mut out = obj.clone();
+    if let Some(map) = out.as_object_mut() {
+      map.entry("name".to_string())
+        .or_insert_with(|| json!(node.name));
+      map.remove("tag");
+    }
+    return Ok(out);
+  }
+  singbox_outbound_to_clash(obj)
+    .ok_or_else(|| format!("节点「{}」是旧版 sing-box 格式且无法转换，请重新拉取订阅", node.name))
+}
+
+fn singbox_outbound_to_clash(obj: &Value) -> Option<Value> {
+  let raw_type = obj.get("type").and_then(val_as_str)?.to_ascii_lowercase();
+  let server = obj.get("server").and_then(val_as_str)?;
+  let port = obj
+    .get("server_port")
+    .or_else(|| obj.get("port"))
+    .and_then(val_as_u16)
+    .filter(|p| *p > 0)?;
+  let mut out = serde_json::Map::new();
+  out.insert("server".to_string(), json!(server));
+  out.insert("port".to_string(), json!(port));
+  if let Some(name) = obj.get("name").or_else(|| obj.get("tag")).and_then(val_as_str) {
+    out.insert("name".to_string(), json!(name));
+  }
+  // TLS 对象 -> clash 扁平字段
+  let tls = obj.get("tls");
+  let tls_enabled = tls
+    .and_then(|t| t.get("enabled"))
+    .and_then(val_as_bool)
+    .unwrap_or(false);
+  let apply_tls = |out: &mut serde_json::Map<String, Value>| {
+    if tls_enabled {
+      out.insert("tls".to_string(), json!(true));
+    }
+    if let Some(t) = tls {
+      if let Some(sni) = t.get("server_name").and_then(val_as_str) {
+        out.insert("servername".to_string(), json!(sni));
+        out.insert("sni".to_string(), json!(sni));
+      }
+      if t.get("insecure").and_then(val_as_bool).unwrap_or(false) {
+        out.insert("skip-cert-verify".to_string(), json!(true));
+      }
+      if let Some(alpn) = t.get("alpn").filter(|v| v.is_array()) {
+        out.insert("alpn".to_string(), alpn.clone());
+      }
+      if let Some(fp) = t
+        .get("utls")
+        .and_then(|u| u.get("fingerprint"))
+        .and_then(val_as_str)
+      {
+        out.insert("client-fingerprint".to_string(), json!(fp));
+      }
+      if let Some(reality) = t.get("reality") {
+        if let Some(pk) = reality.get("public_key").and_then(val_as_str) {
+          let mut r = serde_json::Map::new();
+          r.insert("public-key".to_string(), json!(pk));
+          if let Some(sid) = reality.get("short_id").and_then(val_as_str) {
+            r.insert("short-id".to_string(), json!(sid));
+          }
+          out.insert("reality-opts".to_string(), Value::Object(r));
+          out.insert("tls".to_string(), json!(true));
+        }
+      }
+    }
+  };
+  // transport 对象 -> clash network + *-opts
+  let apply_transport = |out: &mut serde_json::Map<String, Value>| {
+    if let Some(tr) = obj.get("transport") {
+      match tr.get("type").and_then(val_as_str).as_deref() {
+        Some("ws") => {
+          out.insert("network".to_string(), json!("ws"));
+          let mut opts = serde_json::Map::new();
+          if let Some(p) = tr.get("path").and_then(val_as_str) {
+            opts.insert("path".to_string(), json!(p));
+          }
+          if let Some(h) = tr
+            .get("headers")
+            .and_then(|h| h.get("Host").or_else(|| h.get("host")))
+            .and_then(val_as_str)
+          {
+            opts.insert("headers".to_string(), json!({ "Host": h }));
+          }
+          out.insert("ws-opts".to_string(), Value::Object(opts));
+        }
+        Some("grpc") => {
+          out.insert("network".to_string(), json!("grpc"));
+          if let Some(sn) = tr.get("service_name").and_then(val_as_str) {
+            out.insert(
+              "grpc-opts".to_string(),
+              json!({ "grpc-service-name": sn }),
+            );
+          }
+        }
+        Some("http") => {
+          out.insert("network".to_string(), json!("h2"));
+          let mut opts = serde_json::Map::new();
+          if let Some(p) = tr.get("path").and_then(val_as_str) {
+            opts.insert("path".to_string(), json!(p));
+          }
+          if let Some(host) = tr.get("host").filter(|v| v.is_array()) {
+            opts.insert("host".to_string(), host.clone());
+          }
+          out.insert("h2-opts".to_string(), Value::Object(opts));
+        }
+        _ => {}
+      }
+    }
+  };
+  match raw_type.as_str() {
+    "shadowsocks" | "ss" => {
+      out.insert("type".to_string(), json!("ss"));
+      out.insert("cipher".to_string(), json!(obj.get("method").and_then(val_as_str)?));
+      out.insert(
+        "password".to_string(),
+        json!(obj.get("password").and_then(val_as_str)?),
+      );
+      if let Some(plugin) = obj.get("plugin").and_then(val_as_str) {
+        out.insert("plugin".to_string(), json!(plugin));
+        if let Some(opts) = obj.get("plugin_opts").and_then(val_as_str) {
+          out.insert("plugin-opts".to_string(), json!({ "mode": opts }));
+        }
+      }
+    }
+    "vmess" => {
+      out.insert("type".to_string(), json!("vmess"));
+      out.insert("uuid".to_string(), json!(obj.get("uuid").and_then(val_as_str)?));
+      out.insert(
+        "alterId".to_string(),
+        json!(obj.get("alter_id").and_then(val_as_u16).unwrap_or(0)),
+      );
+      out.insert(
+        "cipher".to_string(),
+        json!(obj
+          .get("security")
+          .and_then(val_as_str)
+          .unwrap_or_else(|| "auto".to_string())),
+      );
+      apply_tls(&mut out);
+      apply_transport(&mut out);
+    }
+    "vless" => {
+      out.insert("type".to_string(), json!("vless"));
+      out.insert("uuid".to_string(), json!(obj.get("uuid").and_then(val_as_str)?));
+      if let Some(flow) = obj.get("flow").and_then(val_as_str) {
+        out.insert("flow".to_string(), json!(flow));
+      }
+      apply_tls(&mut out);
+      apply_transport(&mut out);
+    }
+    "trojan" => {
+      out.insert("type".to_string(), json!("trojan"));
+      out.insert(
+        "password".to_string(),
+        json!(obj.get("password").and_then(val_as_str)?),
+      );
+      apply_tls(&mut out);
+      apply_transport(&mut out);
+    }
+    "hysteria2" => {
+      out.insert("type".to_string(), json!("hysteria2"));
+      out.insert(
+        "password".to_string(),
+        json!(obj.get("password").and_then(val_as_str)?),
+      );
+      if let Some(obfs) = obj.get("obfs") {
+        if let Some(t) = obfs.get("type").and_then(val_as_str) {
+          out.insert("obfs".to_string(), json!(t));
+        }
+        if let Some(pw) = obfs.get("password").and_then(val_as_str) {
+          out.insert("obfs-password".to_string(), json!(pw));
+        }
+      }
+      apply_tls(&mut out);
+    }
+    "tuic" => {
+      out.insert("type".to_string(), json!("tuic"));
+      out.insert("uuid".to_string(), json!(obj.get("uuid").and_then(val_as_str)?));
+      if let Some(pw) = obj.get("password").and_then(val_as_str) {
+        out.insert("password".to_string(), json!(pw));
+      }
+      if let Some(cc) = obj.get("congestion_control").and_then(val_as_str) {
+        out.insert("congestion-controller".to_string(), json!(cc));
+      }
+      apply_tls(&mut out);
+    }
+    "anytls" => {
+      out.insert("type".to_string(), json!("anytls"));
+      out.insert(
+        "password".to_string(),
+        json!(obj.get("password").and_then(val_as_str)?),
+      );
+      apply_tls(&mut out);
+    }
+    "socks" | "socks5" => {
+      out.insert("type".to_string(), json!("socks5"));
+      if let Some(u) = obj.get("username").and_then(val_as_str) {
+        out.insert("username".to_string(), json!(u));
+      }
+      if let Some(p) = obj.get("password").and_then(val_as_str) {
+        out.insert("password".to_string(), json!(p));
+      }
+    }
+    "http" => {
+      out.insert("type".to_string(), json!("http"));
+      if let Some(u) = obj.get("username").and_then(val_as_str) {
+        out.insert("username".to_string(), json!(u));
+      }
+      if let Some(p) = obj.get("password").and_then(val_as_str) {
+        out.insert("password".to_string(), json!(p));
+      }
+      apply_tls(&mut out);
+    }
+    _ => return None,
+  }
+  Some(Value::Object(out))
+}
+
+/// clash proxy -> sing-box outbound，仅移动端 sing-box 库仍需要。
+#[cfg(any(mobile, test))]
+fn clash_to_singbox_outbound(obj: &Value) -> Option<Value> {
+  convert_clash_proxy_to_node(obj).map(|n| n.outbound)
+}
+
 fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
   let raw_type = obj.get("type").and_then(val_as_str)?.to_ascii_lowercase();
   let server = obj
@@ -478,6 +779,80 @@ fn parse_query_map(url: &Url) -> std::collections::HashMap<String, String> {
     .collect()
 }
 
+fn clash_transport_fields(
+  out: &mut serde_json::Map<String, Value>,
+  net: Option<&str>,
+  path: Option<String>,
+  host: Option<String>,
+  service_name: Option<String>,
+) {
+  match net.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    Some("ws") => {
+      out.insert("network".to_string(), json!("ws"));
+      let mut opts = serde_json::Map::new();
+      if let Some(p) = path.filter(|s| !s.is_empty()) {
+        opts.insert("path".to_string(), json!(p));
+      }
+      if let Some(h) = host.filter(|s| !s.is_empty()) {
+        opts.insert("headers".to_string(), json!({ "Host": h }));
+      }
+      out.insert("ws-opts".to_string(), Value::Object(opts));
+    }
+    Some("grpc") => {
+      out.insert("network".to_string(), json!("grpc"));
+      if let Some(sn) = service_name.or(path).filter(|s| !s.is_empty()) {
+        out.insert("grpc-opts".to_string(), json!({ "grpc-service-name": sn }));
+      }
+    }
+    Some("h2") | Some("http") => {
+      out.insert("network".to_string(), json!("h2"));
+      let mut opts = serde_json::Map::new();
+      if let Some(p) = path.filter(|s| !s.is_empty()) {
+        opts.insert("path".to_string(), json!(p));
+      }
+      if let Some(h) = host.filter(|s| !s.is_empty()) {
+        let hosts: Vec<String> = h
+          .split(',')
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string)
+          .collect();
+        if !hosts.is_empty() {
+          opts.insert("host".to_string(), json!(hosts));
+        }
+      }
+      out.insert("h2-opts".to_string(), Value::Object(opts));
+    }
+    _ => {}
+  }
+}
+
+fn clash_tls_fields(
+  out: &mut serde_json::Map<String, Value>,
+  enabled: bool,
+  sni: Option<String>,
+  insecure: bool,
+  alpn: Vec<String>,
+  fingerprint: Option<String>,
+) {
+  if enabled {
+    out.insert("tls".to_string(), json!(true));
+  }
+  if let Some(s) = sni.filter(|s| !s.is_empty()) {
+    out.insert("servername".to_string(), json!(s));
+    out.insert("sni".to_string(), json!(s));
+  }
+  if insecure {
+    out.insert("skip-cert-verify".to_string(), json!(true));
+  }
+  if !alpn.is_empty() {
+    out.insert("alpn".to_string(), json!(alpn));
+  }
+  if let Some(fp) = fingerprint.filter(|s| !s.is_empty()) {
+    out.insert("client-fingerprint".to_string(), json!(fp));
+  }
+}
+
 fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
   let line = raw_line.trim();
   if line.is_empty() || line.starts_with('#') {
@@ -500,34 +875,39 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       .get("ps")
       .and_then(val_as_str)
       .unwrap_or_else(|| format!("{server}:{port}"));
-    let alter_id = v.get("aid").and_then(val_as_u16).unwrap_or(0);
-    let security = v
-      .get("scy")
-      .and_then(val_as_str)
-      .unwrap_or_else(|| "auto".to_string());
-    let net = v.get("net").and_then(val_as_str);
-    let host = v.get("host").and_then(val_as_str);
-    let path = v.get("path").and_then(val_as_str);
-    let tls_enabled = v.get("tls").and_then(val_as_bool).unwrap_or(false);
-    let sni = v.get("sni").and_then(val_as_str).or_else(|| host.clone());
-    let fp = v.get("fp").and_then(val_as_str);
-    let skip_cert = v
-      .get("skip-cert-verify")
-      .and_then(val_as_bool)
-      .unwrap_or(false);
     let mut out = serde_json::Map::new();
+    out.insert("name".to_string(), json!(name));
     out.insert("type".to_string(), json!("vmess"));
     out.insert("server".to_string(), json!(server));
-    out.insert("server_port".to_string(), json!(port));
+    out.insert("port".to_string(), json!(port));
     out.insert("uuid".to_string(), json!(uuid));
-    out.insert("security".to_string(), json!(security));
-    out.insert("alter_id".to_string(), json!(alter_id));
-    if let Some(tls) = build_tls_object(tls_enabled, sni, skip_cert, vec![], fp, None, None) {
-      out.insert("tls".to_string(), tls);
-    }
-    if let Some(tr) = build_transport_object(net.as_deref(), path, host.clone(), None) {
-      out.insert("transport".to_string(), tr);
-    }
+    out.insert(
+      "alterId".to_string(),
+      json!(v.get("aid").and_then(val_as_u16).unwrap_or(0)),
+    );
+    out.insert(
+      "cipher".to_string(),
+      json!(v
+        .get("scy")
+        .and_then(val_as_str)
+        .unwrap_or_else(|| "auto".to_string())),
+    );
+    let host = v.get("host").and_then(val_as_str);
+    clash_tls_fields(
+      &mut out,
+      v.get("tls").and_then(val_as_bool).unwrap_or(false),
+      v.get("sni").and_then(val_as_str).or_else(|| host.clone()),
+      v.get("skip-cert-verify").and_then(val_as_bool).unwrap_or(false),
+      vec![],
+      v.get("fp").and_then(val_as_str),
+    );
+    clash_transport_fields(
+      &mut out,
+      v.get("net").and_then(val_as_str).as_deref(),
+      v.get("path").and_then(val_as_str),
+      host,
+      None,
+    );
     return Some(make_node("vmess", name, server, port, Value::Object(out)));
   }
 
@@ -536,7 +916,7 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       Some((a, b)) => (a, Some(percent_decode(b))),
       None => (rest, None),
     };
-    let (without_q, _) = main_part.split_once('?').unwrap_or((main_part, ""));
+    let (without_q, query) = main_part.split_once('?').unwrap_or((main_part, ""));
     let (creds, host_port) = if let Some((left, right)) = without_q.split_once('@') {
       let decoded = decode_base64_flexible(left).unwrap_or_else(|| percent_decode(left));
       (decoded, right.to_string())
@@ -550,14 +930,35 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
     let clean_server = server.trim_matches(['[', ']']).to_string();
     let port: u16 = port_str.parse().ok().filter(|p| *p > 0)?;
     let name = frag.unwrap_or_else(|| format!("{clean_server}:{port}"));
-    let outbound = json!({
-      "type": "shadowsocks",
-      "server": clean_server,
-      "server_port": port,
-      "method": method,
-      "password": password,
-    });
-    return Some(make_node("ss", name, clean_server, port, outbound));
+    let mut out = serde_json::Map::new();
+    out.insert("name".to_string(), json!(name));
+    out.insert("type".to_string(), json!("ss"));
+    out.insert("server".to_string(), json!(clean_server));
+    out.insert("port".to_string(), json!(port));
+    out.insert("cipher".to_string(), json!(method));
+    out.insert("password".to_string(), json!(password));
+    // plugin=obfs-local;obfs=http;obfs-host=... 形式
+    for pair in query.split('&') {
+      if let Some((k, val)) = pair.split_once('=') {
+        if k == "plugin" {
+          let decoded = percent_decode(val);
+          let mut parts = decoded.split(';');
+          if let Some(plugin) = parts.next().filter(|s| !s.is_empty()) {
+            out.insert("plugin".to_string(), json!(plugin));
+            let mut opts = serde_json::Map::new();
+            for part in parts {
+              if let Some((ok, ov)) = part.split_once('=') {
+                opts.insert(ok.to_string(), json!(ov));
+              }
+            }
+            if !opts.is_empty() {
+              out.insert("plugin-opts".to_string(), Value::Object(opts));
+            }
+          }
+        }
+      }
+    }
+    return Some(make_node("ss", name, clean_server, port, Value::Object(out)));
   }
 
   let parsed = Url::parse(line).ok()?;
@@ -591,6 +992,15 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
         .collect()
     })
     .unwrap_or_default();
+  let base = |proto: &str| {
+    let mut out = serde_json::Map::new();
+    out.insert("name".to_string(), json!(name.clone()));
+    out.insert("type".to_string(), json!(proto));
+    out.insert("server".to_string(), json!(server.clone()));
+    out.insert("port".to_string(), json!(port));
+    out.insert("udp".to_string(), json!(true));
+    out
+  };
 
   match scheme.as_str() {
     "vless" => {
@@ -598,32 +1008,36 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       if uuid.is_empty() {
         return None;
       }
-      let flow = q.get("flow").cloned().filter(|s| !s.is_empty());
       let sec = q.get("security").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
       let r_pk = q.get("pbk").cloned().filter(|s| !s.is_empty());
-      let r_sid = q.get("sid").cloned().filter(|s| !s.is_empty());
-      let tls_enabled = sec == "tls" || sec == "reality" || r_pk.is_some();
-      let net = q.get("type").map(String::as_str);
-      let tr = build_transport_object(
-        net,
+      let mut out = base("vless");
+      out.insert("uuid".to_string(), json!(uuid));
+      if let Some(fl) = q.get("flow").filter(|s| !s.is_empty()) {
+        out.insert("flow".to_string(), json!(fl));
+      }
+      clash_tls_fields(
+        &mut out,
+        sec == "tls" || sec == "reality" || r_pk.is_some(),
+        sni,
+        insecure,
+        alpn,
+        fp,
+      );
+      if let Some(pk) = r_pk {
+        let mut r = serde_json::Map::new();
+        r.insert("public-key".to_string(), json!(pk));
+        if let Some(sid) = q.get("sid").filter(|s| !s.is_empty()) {
+          r.insert("short-id".to_string(), json!(sid));
+        }
+        out.insert("reality-opts".to_string(), Value::Object(r));
+      }
+      clash_transport_fields(
+        &mut out,
+        q.get("type").map(String::as_str),
         q.get("path").cloned(),
         q.get("host").cloned(),
         q.get("servicename").cloned(),
       );
-      let mut out = serde_json::Map::new();
-      out.insert("type".to_string(), json!("vless"));
-      out.insert("server".to_string(), json!(server));
-      out.insert("server_port".to_string(), json!(port));
-      out.insert("uuid".to_string(), json!(uuid));
-      if let Some(fl) = flow {
-        out.insert("flow".to_string(), json!(fl));
-      }
-      if let Some(tls) = build_tls_object(tls_enabled, sni, insecure, alpn, fp, r_pk, r_sid) {
-        out.insert("tls".to_string(), tls);
-      }
-      if let Some(t) = tr {
-        out.insert("transport".to_string(), t);
-      }
       Some(make_node("vless", name, server, port, Value::Object(out)))
     }
     "trojan" => {
@@ -631,24 +1045,16 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       if password.is_empty() {
         return None;
       }
-      let net = q.get("type").map(String::as_str);
-      let tr = build_transport_object(
-        net,
+      let mut out = base("trojan");
+      out.insert("password".to_string(), json!(password));
+      clash_tls_fields(&mut out, true, sni.or_else(|| Some(server.clone())), insecure, alpn, fp);
+      clash_transport_fields(
+        &mut out,
+        q.get("type").map(String::as_str),
         q.get("path").cloned(),
         q.get("host").cloned(),
         q.get("servicename").cloned(),
       );
-      let mut out = serde_json::Map::new();
-      out.insert("type".to_string(), json!("trojan"));
-      out.insert("server".to_string(), json!(server));
-      out.insert("server_port".to_string(), json!(port));
-      out.insert("password".to_string(), json!(password));
-      if let Some(tls) = build_tls_object(true, sni.or_else(|| Some(server.clone())), insecure, alpn, fp, None, None) {
-        out.insert("tls".to_string(), tls);
-      }
-      if let Some(t) = tr {
-        out.insert("transport".to_string(), t);
-      }
       Some(make_node("trojan", name, server, port, Value::Object(out)))
     }
     "hysteria2" | "hy2" => {
@@ -656,22 +1062,18 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       if password.is_empty() {
         return None;
       }
-      let mut out = serde_json::Map::new();
-      out.insert("type".to_string(), json!("hysteria2"));
-      out.insert("server".to_string(), json!(server));
-      out.insert("server_port".to_string(), json!(port));
+      let mut out = base("hysteria2");
       out.insert("password".to_string(), json!(password));
       if let Some(obfs) = q.get("obfs").filter(|s| !s.is_empty()) {
-        let mut o = serde_json::Map::new();
-        o.insert("type".to_string(), json!(obfs));
+        out.insert("obfs".to_string(), json!(obfs));
         if let Some(pw) = q.get("obfs-password").filter(|s| !s.is_empty()) {
-          o.insert("password".to_string(), json!(pw));
+          out.insert("obfs-password".to_string(), json!(pw));
         }
-        out.insert("obfs".to_string(), Value::Object(o));
       }
-      if let Some(tls) = build_tls_object(true, sni.or_else(|| Some(server.clone())), insecure, alpn, None, None, None) {
-        out.insert("tls".to_string(), tls);
+      if let Some(ports) = q.get("mport").filter(|s| !s.is_empty()) {
+        out.insert("ports".to_string(), json!(ports));
       }
+      clash_tls_fields(&mut out, true, sni.or_else(|| Some(server.clone())), insecure, alpn, None);
       Some(make_node("hysteria2", name, server, port, Value::Object(out)))
     }
     "tuic" => {
@@ -679,32 +1081,34 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       if uuid.is_empty() {
         return None;
       }
-      let password = parsed.password().map(percent_decode).unwrap_or_default();
-      let cc = q
-        .get("congestion_control")
-        .or_else(|| q.get("congestion-controller"))
-        .cloned()
-        .unwrap_or_else(|| "bbr".to_string());
-      let mut out = serde_json::Map::new();
-      out.insert("type".to_string(), json!("tuic"));
-      out.insert("server".to_string(), json!(server));
-      out.insert("server_port".to_string(), json!(port));
+      let mut out = base("tuic");
       out.insert("uuid".to_string(), json!(uuid));
-      if !password.is_empty() {
-        out.insert("password".to_string(), json!(password));
+      if let Some(pw) = parsed.password().map(percent_decode).filter(|s| !s.is_empty()) {
+        out.insert("password".to_string(), json!(pw));
       }
-      out.insert("congestion_control".to_string(), json!(cc));
-      if let Some(tls) = build_tls_object(true, sni.or_else(|| Some(server.clone())), insecure, alpn, None, None, None) {
-        out.insert("tls".to_string(), tls);
-      }
+      out.insert(
+        "congestion-controller".to_string(),
+        json!(q
+          .get("congestion_control")
+          .or_else(|| q.get("congestion-controller"))
+          .cloned()
+          .unwrap_or_else(|| "bbr".to_string())),
+      );
+      clash_tls_fields(&mut out, true, sni.or_else(|| Some(server.clone())), insecure, alpn, None);
       Some(make_node("tuic", name, server, port, Value::Object(out)))
     }
+    "anytls" => {
+      let password = percent_decode(parsed.username());
+      if password.is_empty() {
+        return None;
+      }
+      let mut out = base("anytls");
+      out.insert("password".to_string(), json!(password));
+      clash_tls_fields(&mut out, true, sni.or_else(|| Some(server.clone())), insecure, alpn, fp);
+      Some(make_node("anytls", name, server, port, Value::Object(out)))
+    }
     "socks5" | "socks5h" | "socks" => {
-      let mut out = serde_json::Map::new();
-      out.insert("type".to_string(), json!("socks"));
-      out.insert("server".to_string(), json!(server));
-      out.insert("server_port".to_string(), json!(port));
-      out.insert("version".to_string(), json!("5"));
+      let mut out = base("socks5");
       let u = percent_decode(parsed.username());
       if !u.is_empty() {
         out.insert("username".to_string(), json!(u));
@@ -715,10 +1119,7 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       Some(make_node("socks5", name, server, port, Value::Object(out)))
     }
     "http" | "https" => {
-      let mut out = serde_json::Map::new();
-      out.insert("type".to_string(), json!("http"));
-      out.insert("server".to_string(), json!(server));
-      out.insert("server_port".to_string(), json!(port));
+      let mut out = base("http");
       let u = percent_decode(parsed.username());
       if !u.is_empty() {
         out.insert("username".to_string(), json!(u));
@@ -727,9 +1128,7 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
         out.insert("password".to_string(), json!(p));
       }
       if scheme == "https" {
-        if let Some(tls) = build_tls_object(true, sni.or_else(|| Some(server.clone())), insecure, vec![], None, None, None) {
-          out.insert("tls".to_string(), tls);
-        }
+        clash_tls_fields(&mut out, true, sni.or_else(|| Some(server.clone())), insecure, vec![], None);
       }
       Some(make_node("http", name, server, port, Value::Object(out)))
     }
@@ -758,34 +1157,26 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
 
   if trimmed.starts_with('{') {
     if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
+      // Clash JSON: { "proxies": [...] }
+      if let Some(proxies) = json_val.get("proxies").and_then(|v| v.as_array()) {
+        for proxy in proxies {
+          if let Some(node) = clash_proxy_to_node(proxy, None) {
+            push_unique_node(&mut nodes, &mut seen_ids, node);
+          }
+        }
+        if !nodes.is_empty() {
+          return Ok(nodes);
+        }
+      }
+      // sing-box JSON: { "outbounds": [...] } 转 clash 对象
       if let Some(outbounds) = json_val.get("outbounds").and_then(|v| v.as_array()) {
         for ob in outbounds {
-          let Some(proto) = ob.get("type").and_then(val_as_str) else {
+          let Some(clash) = singbox_outbound_to_clash(ob) else {
             continue;
           };
-          let lower = proto.to_ascii_lowercase();
-          if !matches!(
-            lower.as_str(),
-            "vmess" | "vless" | "shadowsocks" | "trojan" | "hysteria2" | "tuic" | "socks" | "http"
-          ) {
-            continue;
+          if let Some(node) = clash_proxy_to_node(&clash, None) {
+            push_unique_node(&mut nodes, &mut seen_ids, node);
           }
-          let Some(server) = ob.get("server").and_then(val_as_str) else {
-            continue;
-          };
-          let Some(port) = ob.get("server_port").and_then(val_as_u16).filter(|p| *p > 0) else {
-            continue;
-          };
-          let name = ob
-            .get("tag")
-            .and_then(val_as_str)
-            .unwrap_or_else(|| format!("{server}:{port}"));
-          let proto_label = if lower == "shadowsocks" { "ss" } else { lower.as_str() };
-          push_unique_node(
-            &mut nodes,
-            &mut seen_ids,
-            make_node(proto_label, name, server, port, ob.clone()),
-          );
         }
         if !nodes.is_empty() {
           return Ok(nodes);
@@ -794,17 +1185,22 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
     }
   }
 
-  if trimmed.contains("proxies:") {
+  if trimmed.contains("proxies:") || trimmed.contains("proxy-providers:") {
     if let Ok(yaml_val) = serde_yaml::from_str::<Value>(trimmed) {
       if let Some(proxies) = yaml_val.get("proxies").and_then(|v| v.as_array()) {
-        for p in proxies {
-          if let Some(node) = convert_clash_proxy_to_node(p) {
+        for proxy in proxies {
+          if let Some(node) = clash_proxy_to_node(proxy, None) {
             push_unique_node(&mut nodes, &mut seen_ids, node);
           }
         }
         if !nodes.is_empty() {
           return Ok(nodes);
         }
+      }
+      // 只有 proxy-providers、没有内联 proxies：返回空列表，
+      // 由 fetch 层跟进拉取 provider 后合并（见 fetch_subscription_nodes）。
+      if yaml_val.get("proxy-providers").is_some() {
+        return Ok(nodes);
       }
     }
   }
@@ -822,9 +1218,101 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
   }
 
   if nodes.is_empty() {
-    return Err("未能从订阅内容中解析出支持的节点（支持 Clash YAML / Base64 URI / sing-box JSON）".to_string());
+    return Err("未能从订阅内容中解析出节点（支持 mihomo/Clash YAML、proxy-providers、Base64 URI、sing-box JSON）".to_string());
   }
   Ok(nodes)
+}
+
+#[derive(Debug, Clone)]
+pub struct ProxyProviderSpec {
+  pub name: String,
+  pub url: String,
+  pub additional_prefix: Option<String>,
+}
+
+/// 从订阅 YAML 提取 proxy-providers（仅 http 类型、只跟一层）。
+pub fn extract_proxy_providers(raw: &str) -> Vec<ProxyProviderSpec> {
+  let trimmed = raw.trim();
+  if !trimmed.contains("proxy-providers") {
+    return Vec::new();
+  }
+  let Ok(yaml_val) = serde_yaml::from_str::<Value>(trimmed) else {
+    return Vec::new();
+  };
+  let Some(providers) = yaml_val.get("proxy-providers").and_then(|v| v.as_object()) else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  for (name, spec) in providers {
+    let ptype = spec
+      .get("type")
+      .and_then(val_as_str)
+      .unwrap_or_else(|| "http".to_string())
+      .to_ascii_lowercase();
+    if ptype != "http" {
+      continue;
+    }
+    let Some(url) = spec.get("url").and_then(val_as_str) else {
+      continue;
+    };
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+      continue;
+    }
+    let additional_prefix = spec
+      .get("override")
+      .and_then(|o| o.get("additional-prefix"))
+      .and_then(val_as_str);
+    out.push(ProxyProviderSpec {
+      name: name.clone(),
+      url,
+      additional_prefix,
+    });
+    if out.len() >= 10 {
+      break;
+    }
+  }
+  out
+}
+
+/// 把一个 proxy-provider 拉回的内容合并进节点列表，名称加前缀防重名。
+pub fn merge_provider_nodes(
+  nodes: &mut Vec<SubscriptionNode>,
+  provider: &ProxyProviderSpec,
+  body: &str,
+) -> usize {
+  let prefix = provider
+    .additional_prefix
+    .clone()
+    .unwrap_or_else(|| format!("{}-", provider.name));
+  let mut seen_ids: HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+  let before = nodes.len();
+  let trimmed = body.trim();
+  let mut parsed: Vec<SubscriptionNode> = Vec::new();
+  if let Ok(yaml_val) = serde_yaml::from_str::<Value>(trimmed) {
+    if let Some(proxies) = yaml_val.get("proxies").and_then(|v| v.as_array()) {
+      for proxy in proxies {
+        if let Some(node) = clash_proxy_to_node(proxy, Some(&prefix)) {
+          parsed.push(node);
+        }
+      }
+    }
+  }
+  if parsed.is_empty() {
+    if let Ok(list) = parse_subscription_content(trimmed) {
+      for mut node in list {
+        node.name = format!("{prefix}{}", node.name);
+        if let Some(map) = node.outbound.as_object_mut() {
+          map.insert("name".to_string(), json!(node.name));
+        }
+        node.id = stable_node_id(&node.protocol, &node.server, node.port, &node.name);
+        parsed.push(node);
+      }
+    }
+  }
+  for node in parsed {
+    push_unique_node(nodes, &mut seen_ids, node);
+  }
+  nodes.len() - before
 }
 
 fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
@@ -840,8 +1328,15 @@ fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
   parts.join(": ")
 }
 
+const SUBSCRIPTION_USER_AGENTS: [&str; 3] = [
+  "mihomo/1.19.35",
+  "clash-verge/v2.0.0",
+  "ClashforWindows/0.20.39",
+];
+
 async fn send_subscription_get(
   url: &str,
+  user_agent: &str,
   accept_invalid_certs: bool,
   no_proxy: bool,
 ) -> Result<reqwest::Response, reqwest::Error> {
@@ -856,14 +1351,12 @@ async fn send_subscription_get(
   }
   .connect_timeout(Duration::from_secs(6))
   .timeout(Duration::from_secs(12))
-  .user_agent("clash-verge/v2.0.0");
+  .user_agent(user_agent.to_string());
   if no_proxy {
     builder = builder.no_proxy();
   }
   let client = builder.build()?;
-  let mut req = client
-    .get(url)
-    .header(reqwest::header::ACCEPT, "*/*");
+  let mut req = client.get(url).header(reqwest::header::ACCEPT, "*/*");
   if accept_invalid_certs {
     req = req
       .header(reqwest::header::ACCEPT_ENCODING, "identity")
@@ -872,12 +1365,13 @@ async fn send_subscription_get(
   req.send().await
 }
 
-async fn fetch_via_reqwest(
+async fn fetch_body_via_reqwest(
   url: &str,
+  user_agent: &str,
   accept_invalid_certs: bool,
   no_proxy: bool,
-) -> Result<Vec<SubscriptionNode>, String> {
-  let mut resp = send_subscription_get(url, accept_invalid_certs, no_proxy)
+) -> Result<String, String> {
+  let mut resp = send_subscription_get(url, user_agent, accept_invalid_certs, no_proxy)
     .await
     .map_err(|e| format!("拉取订阅失败: {}", format_error_chain(&e)))?;
   let status = resp.status();
@@ -885,7 +1379,6 @@ async fn fetch_via_reqwest(
     return Err(format!("订阅服务器返回异常状态 HTTP {}", status.as_u16()));
   }
   let mut buf: Vec<u8> = Vec::new();
-  let mut read_err: Option<String> = None;
   loop {
     match resp.chunk().await {
       Ok(Some(chunk)) => {
@@ -896,41 +1389,28 @@ async fn fetch_via_reqwest(
       }
       Ok(None) => break,
       Err(e) => {
-        read_err = Some(format!("读取订阅响应内容失败: {}", format_error_chain(&e)));
+        if buf.is_empty() {
+          return Err(format!("读取订阅响应内容失败: {}", format_error_chain(&e)));
+        }
         break;
       }
     }
   }
   if buf.is_empty() {
-    if let Some(err) = read_err {
-      return Err(err);
-    }
     return Err("订阅服务器返回空内容".to_string());
   }
-  let body = String::from_utf8_lossy(&buf);
-  let clean_body = body.strip_prefix('\u{feff}').unwrap_or(&body);
-  match parse_subscription_content(clean_body) {
-    Ok(nodes) => Ok(nodes),
-    Err(parse_err) => Err(read_err.unwrap_or(parse_err)),
-  }
+  let body = String::from_utf8_lossy(&buf).to_string();
+  Ok(body.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(body))
 }
 
 #[cfg(desktop)]
-async fn fetch_via_system_curl(url: &str) -> Result<Vec<SubscriptionNode>, String> {
+async fn fetch_body_via_system_curl(url: &str, user_agent: &str) -> Result<String, String> {
   let target = url.to_string();
+  let ua = user_agent.to_string();
   let out = tokio::task::spawn_blocking(move || {
     let mut cmd = std::process::Command::new("curl");
     cmd
-      .args([
-        "-sSLk",
-        "--compressed",
-        "--max-time",
-        "25",
-        "-A",
-        "clash-verge/v2.0.0",
-        "--",
-        &target,
-      ])
+      .args(["-sSLk", "--compressed", "--max-time", "25", "-A", &ua, "--", &target])
       .stdin(std::process::Stdio::null())
       .stdout(std::process::Stdio::piped())
       .stderr(std::process::Stdio::piped());
@@ -954,35 +1434,111 @@ async fn fetch_via_system_curl(url: &str) -> Result<Vec<SubscriptionNode>, Strin
       format!("curl 请求失败: {err}")
     });
   }
-  let body = String::from_utf8_lossy(&out.stdout);
-  let clean_body = body.strip_prefix('\u{feff}').unwrap_or(&body);
-  parse_subscription_content(clean_body)
+  let body = String::from_utf8_lossy(&out.stdout).to_string();
+  Ok(body.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(body))
 }
 
-async fn race_subscription_fetch(
+async fn race_fetch_body(
   url: &str,
+  user_agent: &str,
   accept_invalid_certs: bool,
-) -> Result<Vec<SubscriptionNode>, String> {
-  let f_proxy = fetch_via_reqwest(url, accept_invalid_certs, false);
-  let f_direct = fetch_via_reqwest(url, accept_invalid_certs, true);
+) -> Result<String, String> {
+  let f_proxy = fetch_body_via_reqwest(url, user_agent, accept_invalid_certs, false);
+  let f_direct = fetch_body_via_reqwest(url, user_agent, accept_invalid_certs, true);
   tokio::pin!(f_proxy);
   tokio::pin!(f_direct);
   tokio::select! {
     res_proxy = &mut f_proxy => match res_proxy {
-      Ok(nodes) => Ok(nodes),
+      Ok(body) => Ok(body),
       Err(err) => match f_direct.await {
-        Ok(nodes) => Ok(nodes),
+        Ok(body) => Ok(body),
         Err(_) => Err(err),
       },
     },
     res_direct = &mut f_direct => match res_direct {
-      Ok(nodes) => Ok(nodes),
+      Ok(body) => Ok(body),
       Err(_) => match f_proxy.await {
-        Ok(nodes) => Ok(nodes),
+        Ok(body) => Ok(body),
         Err(err) => Err(err),
       },
     },
   }
+}
+
+fn body_looks_usable(body: &str) -> bool {
+  match parse_subscription_content(body) {
+    Ok(nodes) => !nodes.is_empty() || !extract_proxy_providers(body).is_empty(),
+    Err(_) => false,
+  }
+}
+
+async fn fetch_subscription_body(url: &str) -> Result<String, String> {
+  let mut first_err: Option<String> = None;
+  // 先以 mihomo 标识拉取（机场按 UA 返回完整配置），解析不出再换其他 UA 重试
+  for ua in SUBSCRIPTION_USER_AGENTS {
+    match race_fetch_body(url, ua, false).await {
+      Ok(body) if body_looks_usable(&body) => return Ok(body),
+      Ok(_) => {
+        if first_err.is_none() {
+          first_err = Some("订阅内容未能解析出节点".to_string());
+        }
+      }
+      Err(err) => {
+        if first_err.is_none() {
+          first_err = Some(err);
+        }
+      }
+    }
+  }
+  if let Ok(body) = race_fetch_body(url, SUBSCRIPTION_USER_AGENTS[0], true).await {
+    if body_looks_usable(&body) {
+      return Ok(body);
+    }
+  }
+  #[cfg(desktop)]
+  {
+    if let Ok(body) = fetch_body_via_system_curl(url, SUBSCRIPTION_USER_AGENTS[0]).await {
+      if body_looks_usable(&body) {
+        return Ok(body);
+      }
+    }
+  }
+  Err(first_err.unwrap_or_else(|| "拉取订阅失败".to_string()))
+}
+
+async fn parse_with_providers(body: &str) -> Result<Vec<SubscriptionNode>, String> {
+  let mut nodes = parse_subscription_content(body)?;
+  let providers = extract_proxy_providers(body);
+  let mut provider_err: Option<String> = None;
+  for provider in &providers {
+    let fetched = tokio::time::timeout(
+      Duration::from_secs(15),
+      race_fetch_body(&provider.url, SUBSCRIPTION_USER_AGENTS[0], false),
+    )
+    .await;
+    match fetched {
+      Ok(Ok(provider_body)) => {
+        merge_provider_nodes(&mut nodes, provider, &provider_body);
+      }
+      Ok(Err(err)) => {
+        if provider_err.is_none() {
+          provider_err = Some(format!("proxy-provider「{}」拉取失败: {err}", provider.name));
+        }
+      }
+      Err(_) => {
+        if provider_err.is_none() {
+          provider_err = Some(format!("proxy-provider「{}」拉取超时", provider.name));
+        }
+      }
+    }
+  }
+  if nodes.is_empty() {
+    return Err(provider_err.unwrap_or_else(|| {
+      "未能从订阅内容中解析出节点（支持 mihomo/Clash YAML、proxy-providers、Base64 URI、sing-box JSON）"
+        .to_string()
+    }));
+  }
+  Ok(nodes)
 }
 
 pub async fn fetch_subscription_nodes(source: &str) -> Result<Vec<SubscriptionNode>, String> {
@@ -991,24 +1547,18 @@ pub async fn fetch_subscription_nodes(source: &str) -> Result<Vec<SubscriptionNo
     return Err("请输入订阅链接或节点分享内容".to_string());
   }
   if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-    return tokio::time::timeout(Duration::from_secs(25), async {
-      let first_err = match race_subscription_fetch(trimmed, false).await {
-        Ok(nodes) => return Ok(nodes),
-        Err(err) => err,
-      };
-      if let Ok(nodes) = race_subscription_fetch(trimmed, true).await {
-        return Ok(nodes);
-      }
-      #[cfg(desktop)]
-      {
-        if let Ok(nodes) = fetch_via_system_curl(trimmed).await {
-          return Ok(nodes);
-        }
-      }
-      Err(first_err)
+    return tokio::time::timeout(Duration::from_secs(45), async {
+      let body = fetch_subscription_body(trimmed).await?;
+      parse_with_providers(&body).await
     })
     .await
     .unwrap_or_else(|_| Err("拉取订阅超时，请检查网络连接或代理设置".to_string()));
+  }
+  // 粘贴的 YAML 若含 proxy-providers，同样跟进拉取一层
+  if !extract_proxy_providers(trimmed).is_empty() {
+    return tokio::time::timeout(Duration::from_secs(30), parse_with_providers(trimmed))
+      .await
+      .unwrap_or_else(|_| Err("拉取 proxy-provider 超时，请检查网络连接".to_string()));
   }
   parse_subscription_content(trimmed)
 }
@@ -1041,7 +1591,7 @@ fn is_virtual_tun_iface(name: &str) -> bool {
     "wintun",
     "clash",
     "mihomo",
-    "sing-box",
+    "mihomo",
     "shadowrocket",
     "wireguard",
     "tailscale",
@@ -1225,11 +1775,13 @@ pub struct ChainedAccountSpec {
   pub landing_url: String,
 }
 
-pub fn build_manual_proxy_outbound(
+/// 手动填写的 http/socks5 代理 URL -> clash proxy 对象。
+/// dialer_proxy 非空时经该节点链式转发（二级中转的落地代理）。
+pub fn build_manual_proxy(
   raw_url: &str,
-  tag: &str,
-  detour: Option<&str>,
-  bind_interface: Option<&str>,
+  name: &str,
+  dialer_proxy: Option<&str>,
+  interface_name: Option<&str>,
 ) -> Result<Value, String> {
   let parsed = crate::platform::parse_account_proxy(raw_url)?
     .ok_or_else(|| "代理地址不能为空".to_string())?;
@@ -1245,9 +1797,10 @@ pub fn build_manual_proxy_outbound(
     .ok_or_else(|| "代理地址缺少端口".to_string())?;
 
   let mut out = serde_json::Map::new();
-  out.insert("tag".to_string(), json!(tag));
+  out.insert("name".to_string(), json!(name));
   out.insert("server".to_string(), json!(server));
-  out.insert("server_port".to_string(), json!(port));
+  out.insert("port".to_string(), json!(port));
+  out.insert("udp".to_string(), json!(true));
 
   match parsed.scheme().to_ascii_lowercase().as_str() {
     "http" => {
@@ -1255,11 +1808,11 @@ pub fn build_manual_proxy_outbound(
     }
     "https" => {
       out.insert("type".to_string(), json!("http"));
-      out.insert("tls".to_string(), json!({ "enabled": true }));
+      out.insert("tls".to_string(), json!(true));
+      out.insert("sni".to_string(), json!(server));
     }
     "socks" | "socks5" | "socks5h" => {
-      out.insert("type".to_string(), json!("socks"));
-      out.insert("version".to_string(), json!("5"));
+      out.insert("type".to_string(), json!("socks5"));
     }
     other => return Err(format!("不支持的链式代理协议: {other}")),
   }
@@ -1275,10 +1828,10 @@ pub fn build_manual_proxy_outbound(
     }
   }
 
-  if let Some(d) = detour.map(str::trim).filter(|s| !s.is_empty()) {
-    out.insert("detour".to_string(), json!(d));
-  } else if let Some(iface) = bind_interface.map(str::trim).filter(|s| !s.is_empty()) {
-    out.insert("bind_interface".to_string(), json!(iface));
+  if let Some(d) = dialer_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+    out.insert("dialer-proxy".to_string(), json!(d));
+  } else if let Some(iface) = interface_name.map(str::trim).filter(|s| !s.is_empty()) {
+    out.insert("interface-name".to_string(), json!(iface));
   }
 
   Ok(Value::Object(out))
@@ -1305,7 +1858,7 @@ pub fn resolve_relay_outbound(
         });
       }
       if let Some(manual_raw) = pref_id.strip_prefix("manual:") {
-        if let Ok(ob) = build_manual_proxy_outbound(manual_raw, "out_relay", None, None) {
+        if let Ok(ob) = build_manual_proxy(manual_raw, "__relay__", None, None) {
           return Some(RelayOutboundSpec {
             outbound: ob,
             bypass_tun: bypass,
@@ -1323,7 +1876,7 @@ pub fn resolve_relay_outbound(
       });
     }
     if let Some(first_proxy) = pool.proxies.first() {
-      if let Ok(ob) = build_manual_proxy_outbound(first_proxy, "out_relay", None, None) {
+      if let Ok(ob) = build_manual_proxy(first_proxy, "__relay__", None, None) {
         return Some(RelayOutboundSpec {
           outbound: ob,
           bypass_tun: bypass,
@@ -1339,7 +1892,7 @@ pub fn resolve_relay_outbound(
     .as_deref()
     .map(str::trim)
     .filter(|s| !s.is_empty())?;
-  let ob = build_manual_proxy_outbound(manual, "out_relay", None, None).ok()?;
+  let ob = build_manual_proxy(manual, "__relay__", None, None).ok()?;
   Some(RelayOutboundSpec {
     outbound: ob,
     bypass_tun: relay.bypass_tun,
@@ -1347,7 +1900,236 @@ pub fn resolve_relay_outbound(
   })
 }
 
+pub struct MihomoConfig {
+  pub config: Value,
+  /// 与 entries 一一对应的、去重后的 mihomo proxy 名称
+  pub proxy_names: Vec<String>,
+}
+
+fn unique_proxy_name(raw: &str, used: &mut HashSet<String>) -> String {
+  // IN-NAME 规则按逗号切分，名称里的逗号必须换掉
+  let base = raw.trim().replace(',', "，");
+  let base = if base.is_empty() { "节点".to_string() } else { base };
+  if used.insert(base.clone()) {
+    return base;
+  }
+  for i in 2..1000 {
+    let cand = format!("{base} #{i}");
+    if used.insert(cand.clone()) {
+      return cand;
+    }
+  }
+  base
+}
+
+fn prepare_clash_proxy(
+  raw: &Value,
+  name: &str,
+  interface_name: Option<&str>,
+) -> Value {
+  let mut map = match raw.clone() {
+    Value::Object(m) => m,
+    _ => serde_json::Map::new(),
+  };
+  map.insert("name".to_string(), json!(name));
+  // 原订阅的 dialer-proxy 可能指向未包含的分组，去掉避免 mihomo 启动失败
+  map.remove("dialer-proxy");
+  map.remove("tag");
+  map.remove("detour");
+  map.remove("bind_interface");
+  map.remove("domain_strategy");
+  if let Some(iface) = interface_name.map(str::trim).filter(|s| !s.is_empty()) {
+    map.insert("interface-name".to_string(), json!(iface));
+  }
+  Value::Object(map)
+}
+
+fn mihomo_base_config(
+  controller_port: u16,
+  secret: &str,
+  enable_ipv6: bool,
+) -> serde_json::Map<String, Value> {
+  let mut root = serde_json::Map::new();
+  root.insert("mode".to_string(), json!("rule"));
+  root.insert("log-level".to_string(), json!("warning"));
+  root.insert("allow-lan".to_string(), json!(false));
+  root.insert("bind-address".to_string(), json!("127.0.0.1"));
+  root.insert("ipv6".to_string(), json!(enable_ipv6));
+  root.insert(
+    "external-controller".to_string(),
+    json!(format!("127.0.0.1:{controller_port}")),
+  );
+  root.insert("secret".to_string(), json!(secret));
+  root.insert(
+    "dns".to_string(),
+    json!({
+      "enable": true,
+      "ipv6": enable_ipv6,
+      "enhanced-mode": "normal",
+      "respect-rules": false,
+      "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+      "nameserver": ["223.5.5.5", "119.29.29.29"],
+      "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
+      "fallback-filter": { "geoip": false }
+    }),
+  );
+  root
+}
+
+/// 生成 mihomo YAML 配置（以 JSON Value 表示，序列化时转 YAML）。
+/// 每节点一个 mixed listener，IN-NAME 规则路由到对应节点。
 #[cfg(any(desktop, test))]
+#[allow(clippy::too_many_arguments)]
+pub fn build_mihomo_config(
+  entries: &[(u16, &SubscriptionNode, bool)],
+  relay: Option<&RelayOutboundSpec>,
+  relay_port: Option<u16>,
+  chained: &[(u16, &ChainedAccountSpec)],
+  bypass_iface: Option<&str>,
+  enable_ipv6: bool,
+  controller_port: u16,
+  secret: &str,
+) -> Result<MihomoConfig, String> {
+  let mut used_names: HashSet<String> = HashSet::new();
+  let mut proxies: Vec<Value> = Vec::new();
+  let mut listeners: Vec<Value> = Vec::new();
+  let mut rules: Vec<Value> = Vec::new();
+  let mut proxy_names: Vec<String> = Vec::new();
+
+  for (idx, (port, node, bypass_tun)) in entries.iter().enumerate() {
+    let raw = normalize_node_proxy(node)?;
+    let name = unique_proxy_name(&node.name, &mut used_names);
+    let iface = if *bypass_tun { bypass_iface } else { None };
+    proxies.push(prepare_clash_proxy(&raw, &name, iface));
+    let in_name = format!("in_{idx}");
+    listeners.push(json!({
+      "name": in_name,
+      "type": "mixed",
+      "listen": "127.0.0.1",
+      "port": port,
+      "udp": true,
+    }));
+    rules.push(json!(format!("IN-NAME,{in_name},{name}")));
+    proxy_names.push(name);
+  }
+
+  if let Some(relay_spec) = relay {
+    let relay_name = unique_proxy_name("__relay__", &mut used_names);
+    // relay.outbound 可能是旧 sing-box 格式（节点）或 clash 格式（手动代理）
+    let relay_raw = if relay_spec.outbound.get("server_port").is_some()
+      || relay_spec.outbound.get("tls").is_some_and(|v| v.is_object())
+    {
+      singbox_outbound_to_clash(&relay_spec.outbound)
+        .ok_or_else(|| "前置线路节点是旧版格式且无法转换，请重新拉取订阅".to_string())?
+    } else {
+      relay_spec.outbound.clone()
+    };
+    let iface = if relay_spec.bypass_tun { bypass_iface } else { None };
+    proxies.push(prepare_clash_proxy(&relay_raw, &relay_name, iface));
+    if let Some(rp) = relay_port {
+      listeners.push(json!({
+        "name": "in_relay",
+        "type": "mixed",
+        "listen": "127.0.0.1",
+        "port": rp,
+        "udp": true,
+      }));
+      rules.push(json!(format!("IN-NAME,in_relay,{relay_name}")));
+    }
+    for (idx, (port, spec)) in chained.iter().enumerate() {
+      let chain_name = unique_proxy_name(&format!("__chain_{idx}__"), &mut used_names);
+      let landing = build_manual_proxy(&spec.landing_url, &chain_name, Some(&relay_name), None)?;
+      proxies.push(landing);
+      let in_name = format!("in_chain_{idx}");
+      listeners.push(json!({
+        "name": in_name,
+        "type": "mixed",
+        "listen": "127.0.0.1",
+        "port": port,
+        "udp": true,
+      }));
+      rules.push(json!(format!("IN-NAME,{in_name},{chain_name}")));
+    }
+  }
+
+  rules.push(json!("MATCH,DIRECT"));
+  let mut root = mihomo_base_config(controller_port, secret, enable_ipv6);
+  root.insert("proxies".to_string(), json!(proxies));
+  root.insert("listeners".to_string(), json!(listeners));
+  root.insert("rules".to_string(), json!(rules));
+  Ok(MihomoConfig {
+    config: Value::Object(root),
+    proxy_names,
+  })
+}
+
+/// 测速专用配置：无 listener，只开 external-controller 走 /proxies/{name}/delay。
+#[cfg(any(desktop, test))]
+pub fn build_mihomo_test_config(
+  nodes: &[&SubscriptionNode],
+  controller_port: u16,
+  secret: &str,
+  bypass_iface: Option<&str>,
+  enable_ipv6: bool,
+) -> Result<MihomoConfig, String> {
+  let mut used_names: HashSet<String> = HashSet::new();
+  let mut proxies: Vec<Value> = Vec::new();
+  let mut proxy_names: Vec<String> = Vec::new();
+  for node in nodes {
+    let raw = normalize_node_proxy(node)?;
+    let name = unique_proxy_name(&node.name, &mut used_names);
+    proxies.push(prepare_clash_proxy(&raw, &name, bypass_iface));
+    proxy_names.push(name);
+  }
+  let mut root = mihomo_base_config(controller_port, secret, enable_ipv6);
+  root.insert("proxies".to_string(), json!(proxies));
+  root.insert("rules".to_string(), json!(["MATCH,DIRECT"]));
+  Ok(MihomoConfig {
+    config: Value::Object(root),
+    proxy_names,
+  })
+}
+
+pub fn mihomo_config_to_yaml(config: &Value) -> Result<String, String> {
+  serde_yaml::to_string(config).map_err(|e| format!("序列化 mihomo 配置失败: {e}"))
+}
+
+/// 节点 -> sing-box outbound，仅移动端 sing-box 库使用。
+/// 不支持的协议返回指向本机无效端口的 socks，fail-closed，绝不直连。
+#[cfg(any(mobile, test))]
+fn node_singbox_outbound(node: &SubscriptionNode) -> Value {
+  if node.outbound.get("server_port").is_some() {
+    return node.outbound.clone();
+  }
+  if let Ok(clash) = normalize_node_proxy(node) {
+    if let Some(ob) = clash_to_singbox_outbound(&clash) {
+      return ob;
+    }
+  }
+  json!({
+    "type": "socks",
+    "server": "127.0.0.1",
+    "server_port": 1,
+    "version": "5",
+  })
+}
+
+#[cfg(any(mobile, test))]
+fn proxy_value_to_singbox(raw: &Value) -> Value {
+  if raw.get("server_port").is_some() {
+    return raw.clone();
+  }
+  clash_to_singbox_outbound(raw).unwrap_or_else(|| {
+    json!({
+      "type": "socks",
+      "server": "127.0.0.1",
+      "server_port": 1,
+      "version": "5",
+    })
+  })
+}
+
+#[cfg(any(mobile, test))]
 #[allow(dead_code)]
 pub fn build_singbox_config(
   entries: &[(u16, &SubscriptionNode, bool)],
@@ -1356,13 +2138,13 @@ pub fn build_singbox_config(
   build_singbox_config_full(entries, None, None, &[], bypass_iface, false)
 }
 
-#[cfg(any(desktop, mobile, test))]
+#[cfg(any(mobile, test))]
 fn apply_outbound_domain_strategy(ob: &mut serde_json::Map<String, Value>, strategy: &str) {
   ob.entry("domain_strategy".to_string())
     .or_insert_with(|| json!(strategy));
 }
 
-#[cfg(any(desktop, mobile, test))]
+#[cfg(any(mobile, test))]
 pub fn build_singbox_config_full(
   entries: &[(u16, &SubscriptionNode, bool)],
   relay: Option<&RelayOutboundSpec>,
@@ -1387,7 +2169,7 @@ pub fn build_singbox_config_full(
       "listen": "127.0.0.1",
       "listen_port": port,
     }));
-    let mut ob = match node.outbound.clone() {
+    let mut ob = match node_singbox_outbound(node) {
       Value::Object(map) => map,
       _ => serde_json::Map::new(),
     };
@@ -1407,11 +2189,11 @@ pub fn build_singbox_config_full(
   }
 
   if let Some(relay_spec) = relay {
-    let mut ob = match relay_spec.outbound.clone() {
+    let mut ob = match proxy_value_to_singbox(&relay_spec.outbound) {
       Value::Object(map) => map,
       _ => serde_json::Map::new(),
     };
-    ob.insert("tag".to_string(), json!("out_relay"));
+    ob.insert("tag".to_string(), json!("__relay__"));
     ob.remove("detour");
     apply_outbound_domain_strategy(&mut ob, domain_strategy);
     if relay_spec.bypass_tun {
@@ -1431,17 +2213,20 @@ pub fn build_singbox_config_full(
       }));
       rules.push(json!({
         "inbound": ["in_relay"],
-        "outbound": "out_relay",
+        "outbound": "__relay__",
       }));
     }
 
     for (idx, (port, spec)) in chained.iter().enumerate() {
       let in_tag = format!("in_chain_{idx}");
       let out_tag = format!("out_chain_{idx}");
-      if let Ok(mut ob_val) =
-        build_manual_proxy_outbound(&spec.landing_url, &out_tag, Some("out_relay"), None)
+      if let Ok(clash_val) =
+        build_manual_proxy(&spec.landing_url, &out_tag, Some("__relay__"), None)
       {
+        let mut ob_val = proxy_value_to_singbox(&clash_val);
         if let Some(map) = ob_val.as_object_mut() {
+          map.insert("tag".to_string(), json!(out_tag));
+          map.insert("detour".to_string(), json!("__relay__"));
           apply_outbound_domain_strategy(map, domain_strategy);
         }
         inbounds.push(json!({
@@ -1494,7 +2279,7 @@ pub fn build_singbox_config_full(
   root
 }
 
-#[cfg(any(desktop, test))]
+#[cfg(any(mobile, test))]
 pub fn build_singbox_test_config(
   nodes: &[&SubscriptionNode],
   clash_api_port: u16,
@@ -1506,7 +2291,7 @@ pub fn build_singbox_test_config(
   let mut outbounds = Vec::with_capacity(nodes.len() + 2);
   for (idx, node) in nodes.iter().enumerate() {
     let out_tag = format!("out_{idx}");
-    let mut ob = match node.outbound.clone() {
+    let mut ob = match node_singbox_outbound(node) {
       Value::Object(map) => map,
       _ => serde_json::Map::new(),
     };
@@ -1599,11 +2384,11 @@ mod desktop_runtime {
     OnceLock::new();
   static RELAY_LOCAL_URL: OnceLock<std::sync::RwLock<Option<Url>>> = OnceLock::new();
 
-  pub fn resolve_singbox_binary() -> Result<PathBuf, String> {
+  pub fn resolve_mihomo_binary() -> Result<PathBuf, String> {
     #[cfg(windows)]
-    let exe_name = "sing-box.exe";
+    let exe_name = "mihomo.exe";
     #[cfg(not(windows))]
-    let exe_name = "sing-box";
+    let exe_name = "mihomo";
 
     if let Ok(cur_exe) = std::env::current_exe() {
       if let Some(dir) = cur_exe.parent() {
@@ -1626,9 +2411,9 @@ mod desktop_runtime {
     };
     if !target_triple.is_empty() {
       let dev_name = if cfg!(windows) {
-        format!("sing-box-{target_triple}.exe")
+        format!("mihomo-{target_triple}.exe")
       } else {
-        format!("sing-box-{target_triple}")
+        format!("mihomo-{target_triple}")
       };
       let dev_path = manifest_dir.join("binaries").join(&dev_name);
       if dev_path.is_file() {
@@ -1640,7 +2425,7 @@ mod desktop_runtime {
       return Ok(PathBuf::from(exe_name));
     }
 
-    Err("未找到内置 sing-box 核心可执行文件，请检查安装完整性或运行 scripts/fetch-sing-box.mjs".to_string())
+    Err("未找到内置 mihomo 核心可执行文件，请检查安装完整性或运行 scripts/fetch-mihomo.mjs".to_string())
   }
 
   fn which_in_path(bin: &str) -> Option<PathBuf> {
@@ -1671,11 +2456,16 @@ mod desktop_runtime {
     Ok(ports)
   }
 
-  fn spawn_singbox_process(bin: &PathBuf, config_path: &PathBuf) -> Result<Child, String> {
+  fn spawn_mihomo_process(
+    bin: &PathBuf,
+    work_dir: &PathBuf,
+    config_path: &PathBuf,
+  ) -> Result<Child, String> {
     let mut cmd = Command::new(bin);
     cmd
-      .arg("run")
-      .arg("-c")
+      .arg("-d")
+      .arg(work_dir)
+      .arg("-f")
       .arg(config_path)
       .stdin(Stdio::null())
       .stdout(Stdio::null())
@@ -1688,7 +2478,7 @@ mod desktop_runtime {
     }
     cmd
       .spawn()
-      .map_err(|e| format!("启动 sing-box 内核失败: {e}"))
+      .map_err(|e| format!("启动 mihomo 内核失败: {e}"))
   }
 
   async fn wait_port_ready(port: u16, child: &mut Child) -> Result<(), String> {
@@ -1702,9 +2492,9 @@ mod desktop_runtime {
         }
         let detail = stderr_msg.trim();
         return Err(if detail.is_empty() {
-          format!("sing-box 启动后异常退出 ({status})")
+          format!("mihomo 启动后异常退出 ({status})")
         } else {
-          format!("sing-box 启动失败: {}", detail.chars().take(240).collect::<String>())
+          format!("mihomo 启动失败: {}", detail.chars().take(240).collect::<String>())
         });
       }
       if tokio::net::TcpStream::connect(&addr).await.is_ok() {
@@ -1712,7 +2502,7 @@ mod desktop_runtime {
       }
       tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Err("等待 sing-box 本地端口就绪超时".to_string())
+    Err("等待 mihomo 本地端口就绪超时".to_string())
   }
 
   pub fn shutdown_all() {
@@ -1769,6 +2559,23 @@ mod desktop_runtime {
       .get()
       .and_then(|m| m.read().ok())
       .and_then(|r| r.clone())
+  }
+
+  fn new_controller_secret() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+  }
+
+  fn write_mihomo_config(
+    app: &AppHandle,
+    sub_dir: &str,
+    config: &Value,
+  ) -> Result<(PathBuf, PathBuf), String> {
+    let dir = runtime_dir(app)?.join(sub_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 mihomo 运行目录失败: {e}"))?;
+    let cfg_path = dir.join("config.yaml");
+    let yaml = mihomo_config_to_yaml(config)?;
+    std::fs::write(&cfg_path, yaml).map_err(|e| format!("写入 mihomo 配置失败: {e}"))?;
+    Ok((dir, cfg_path))
   }
 
   fn runtime_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -1881,7 +2688,7 @@ mod desktop_runtime {
             &a.uuid,
             Some(&a.alias),
           );
-          if build_manual_proxy_outbound(&resolved, "check", Some("out_relay"), None).is_err() {
+          if build_manual_proxy(&resolved, "check", Some("__relay__"), None).is_err() {
             return None;
           }
           Some(ChainedAccountSpec {
@@ -1954,8 +2761,9 @@ mod desktop_runtime {
 
     let total_ports = flat_items.len()
       + if relay_spec.is_some() { 1 } else { 0 }
-      + chained_specs.len();
-    let bin = resolve_singbox_binary()?;
+      + chained_specs.len()
+      + 1; // external-controller
+    let bin = resolve_mihomo_binary()?;
     let ports = allocate_free_ports(total_ports)?;
 
     let pool_ports = &ports[..flat_items.len()];
@@ -1967,7 +2775,8 @@ mod desktop_runtime {
     } else {
       None
     };
-    let chain_ports = &ports[cursor..];
+    let chain_ports = &ports[cursor..cursor + chained_specs.len()];
+    let controller_port = ports[ports.len() - 1];
 
     let cfg_entries: Vec<(u16, &SubscriptionNode, bool)> = pool_ports
       .iter()
@@ -1979,22 +2788,21 @@ mod desktop_runtime {
       .zip(chained_specs.iter())
       .map(|(p, s)| (*p, s))
       .collect();
-    let cfg_json = build_singbox_config_full(
+    let secret = new_controller_secret();
+    let built = build_mihomo_config(
       &cfg_entries,
       relay_spec.as_ref(),
       relay_port,
       &chained_entries,
       bypass_iface.as_deref(),
       relay.enable_ipv6,
-    );
-    let cfg_path = runtime_dir(app)?.join("sing-box-runtime.json");
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入 sing-box 配置失败: {e}"))?;
+      controller_port,
+      &secret,
+    )?;
+    let (work_dir, cfg_path) = write_mihomo_config(app, "mihomo-runtime", &built.config)?;
 
-    let mut child = spawn_singbox_process(&bin, &cfg_path)?;
-    if let Err(err) = wait_port_ready(ports[0], &mut child).await {
+    let mut child = spawn_mihomo_process(&bin, &work_dir, &cfg_path)?;
+    if let Err(err) = wait_port_ready(controller_port, &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
       return Err(err);
@@ -2050,11 +2858,11 @@ mod desktop_runtime {
     entry_url: &str,
     enable_ipv6: bool,
   ) -> Result<crate::platform::ProxyTestResult, String> {
-    let _ = build_manual_proxy_outbound(landing_url, "out_chain_0", Some("out_relay"), None)?;
-    let bin = resolve_singbox_binary()?;
-    let port = *allocate_free_ports(1)?
-      .first()
-      .ok_or_else(|| "分配本地链式测速端口失败".to_string())?;
+    let _ = build_manual_proxy(landing_url, "out_chain_0", Some("__relay__"), None)?;
+    let bin = resolve_mihomo_binary()?;
+    let ports = allocate_free_ports(2)?;
+    let port = ports[0];
+    let controller_port = ports[1];
     let bypass_iface = if relay_spec.bypass_tun {
       detect_physical_bypass_interface()
     } else {
@@ -2065,28 +2873,27 @@ mod desktop_runtime {
       landing_url: landing_url.to_string(),
     };
     let chained = [(port, &chain_spec)];
-    let cfg_json = build_singbox_config_full(
+    let secret = new_controller_secret();
+    let built = build_mihomo_config(
       &[],
       Some(relay_spec),
       None,
       &chained,
       bypass_iface.as_deref(),
       enable_ipv6,
-    );
-    let cfg_path = runtime_dir(app)?.join("sing-box-chain-test.json");
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化链式测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入链式测速配置失败: {e}"))?;
+      controller_port,
+      &secret,
+    )?;
+    let (work_dir, cfg_path) = write_mihomo_config(app, "mihomo-chain-test", &built.config)?;
 
-    let mut child = match spawn_singbox_process(&bin, &cfg_path) {
+    let mut child = match spawn_mihomo_process(&bin, &work_dir, &cfg_path) {
       Ok(c) => c,
       Err(err) => {
         let _ = std::fs::remove_file(&cfg_path);
         return Err(err);
       }
     };
-    if let Err(err) = wait_port_ready(port, &mut child).await {
+    if let Err(err) = wait_port_ready(controller_port, &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
       let _ = std::fs::remove_file(&cfg_path);
@@ -2120,7 +2927,7 @@ mod desktop_runtime {
     Ok(result)
   }
 
-  async fn run_singbox_test_batch(
+  async fn run_mihomo_test_batch(
     app: &AppHandle,
     bin: &PathBuf,
     active: &[&SubscriptionNode],
@@ -2133,14 +2940,13 @@ mod desktop_runtime {
     let clash_api_port = *allocate_free_ports(1)?
       .first()
       .ok_or_else(|| "分配本地测速端口失败".to_string())?;
-    let cfg_json = build_singbox_test_config(active, clash_api_port, bypass_iface, enable_ipv6);
-    let cfg_path = runtime_dir(app)?.join("sing-box-test.json");
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入测速配置失败: {e}"))?;
+    let secret = new_controller_secret();
+    let built =
+      build_mihomo_test_config(active, clash_api_port, &secret, bypass_iface, enable_ipv6)?;
+    let proxy_names = built.proxy_names.clone();
+    let (work_dir, cfg_path) = write_mihomo_config(app, "mihomo-test", &built.config)?;
 
-    let mut child = spawn_singbox_process(bin, &cfg_path)?;
+    let mut child = spawn_mihomo_process(bin, &work_dir, &cfg_path)?;
     if let Err(err) = wait_port_ready(clash_api_port, &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
@@ -2163,6 +2969,8 @@ mod desktop_runtime {
       ""
     };
     for (idx, node) in active.iter().enumerate() {
+      let proxy_name = proxy_names.get(idx).cloned().unwrap_or_default();
+      let secret = secret.clone();
       let node_id = node.id.clone();
       let label = format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name);
       let cli = client.clone();
@@ -2172,10 +2980,24 @@ mod desktop_runtime {
         let _permit = permit_sem.acquire_owned().await;
         let mut final_res: Result<(u64, String), String> = Err("节点连接超时".to_string());
         for probe_encoded in [PROBE_PRIMARY, PROBE_FALLBACK] {
+          let encoded_name: String = proxy_name
+            .bytes()
+            .map(|b| match b {
+              b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+              }
+              _ => format!("%{b:02X}"),
+            })
+            .collect();
           let api_url = format!(
-            "http://127.0.0.1:{clash_api_port}/proxies/out_{idx}/delay?url={probe_encoded}&timeout=5000"
+            "http://127.0.0.1:{clash_api_port}/proxies/{encoded_name}/delay?url={probe_encoded}&timeout=5000"
           );
-          match cli.get(&api_url).send().await {
+          match cli
+            .get(&api_url)
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {secret}"))
+            .send()
+            .await
+          {
             Ok(resp) => {
               let status = resp.status();
               let body: Value = resp.json().await.unwrap_or(Value::Null);
@@ -2245,17 +3067,17 @@ mod desktop_runtime {
       return Ok(Vec::new());
     }
 
-    let bin = resolve_singbox_binary()?;
+    let bin = resolve_mihomo_binary()?;
     let bypass_iface = if bypass_tun {
       detect_physical_bypass_interface()
     } else {
       None
     };
     let results =
-      run_singbox_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6).await?;
+      run_mihomo_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6).await?;
     if bypass_iface.is_some() && results.iter().all(|(_, _, r)| r.is_err()) {
       if let Ok(fallback_results) =
-        run_singbox_test_batch(app, &bin, &active, None, enable_ipv6).await
+        run_mihomo_test_batch(app, &bin, &active, None, enable_ipv6).await
       {
         if fallback_results.iter().any(|(_, _, r)| r.is_ok()) {
           return Ok(fallback_results);
@@ -2302,7 +3124,7 @@ pub async fn probe_chained_proxy_temp(
   _entry_url: &str,
   _enable_ipv6: bool,
 ) -> Result<crate::platform::ProxyTestResult, String> {
-  Err("当前平台不支持内置 sing-box 二级链式代理测试".to_string())
+  Err("当前平台不支持内置 mihomo 二级链式代理测试".to_string())
 }
 
 #[cfg(all(test, desktop))]
@@ -2372,30 +3194,201 @@ proxies:
     assert_eq!(nodes[4].protocol, "hysteria2");
     assert_eq!(nodes[5].protocol, "tuic");
 
-    let cfg = build_singbox_config(
-      &nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (18000 + i as u16, n, true))
-        .collect::<Vec<_>>(),
-      None,
+    // 节点原样保存 clash 对象，不再转 sing-box
+    assert_eq!(nodes[0].outbound["type"], json!("vless"));
+    assert_eq!(nodes[0].outbound["port"], json!(443));
+    assert!(nodes[0].outbound.get("server_port").is_none());
+    assert_eq!(
+      nodes[0].outbound["reality-opts"]["public-key"],
+      json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
     );
-    assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 6);
-    assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 7);
-    assert_eq!(cfg["route"]["rules"].as_array().unwrap().len(), 6);
 
-    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
-      let tmp = std::env::temp_dir().join(format!("singbox-test-{}.json", uuid::Uuid::new_v4()));
-      std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let entries: Vec<_> = nodes
+      .iter()
+      .enumerate()
+      .map(|(i, n)| (18000 + i as u16, n, true))
+      .collect();
+    let built = build_mihomo_config(&entries, None, None, &[], None, false, 19090, "test-secret")
+      .unwrap();
+    let cfg = &built.config;
+    assert_eq!(cfg["mode"], json!("rule"));
+    assert_eq!(cfg["external-controller"], json!("127.0.0.1:19090"));
+    assert_eq!(cfg["secret"], json!("test-secret"));
+    assert_eq!(cfg["listeners"].as_array().unwrap().len(), 6);
+    assert_eq!(cfg["listeners"][0]["type"], json!("mixed"));
+    assert_eq!(cfg["proxies"].as_array().unwrap().len(), 6);
+    assert_eq!(cfg["rules"].as_array().unwrap().len(), 7);
+    assert_eq!(cfg["rules"][0], json!("IN-NAME,in_0,美国-VLESS"));
+    assert_eq!(cfg["rules"][6], json!("MATCH,DIRECT"));
+    assert_eq!(built.proxy_names[0], "美国-VLESS");
+    let yaml = mihomo_config_to_yaml(cfg).unwrap();
+    assert!(yaml.contains("listeners:"));
+    assert!(yaml.contains("IN-NAME,in_0,美国-VLESS"));
+
+    if let Ok(bin) = desktop_runtime::resolve_mihomo_binary() {
+      let dir = std::env::temp_dir().join(format!("mihomo-test-{}", uuid::Uuid::new_v4()));
+      std::fs::create_dir_all(&dir).unwrap();
+      let tmp = dir.join("config.yaml");
+      std::fs::write(&tmp, &yaml).unwrap();
       let status = std::process::Command::new(&bin)
-        .arg("check")
-        .arg("-c")
+        .arg("-t")
+        .arg("-d")
+        .arg(&dir)
+        .arg("-f")
         .arg(&tmp)
         .status()
         .unwrap();
-      let _ = std::fs::remove_file(&tmp);
-      assert!(status.success(), "sing-box check failed for generated config");
+      let _ = std::fs::remove_dir_all(&dir);
+      assert!(status.success(), "mihomo -t failed for generated config");
     }
+  }
+
+  #[test]
+  fn parse_clash_yaml_keeps_anytls_and_wireguard_nodes() {
+    let yaml = r#"
+proxies:
+  - name: "AnyTLS-01"
+    type: anytls
+    server: any.example.com
+    port: 443
+    password: apass
+    sni: any.example.com
+  - name: "WG-01"
+    type: wireguard
+    private-key: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=
+    peers:
+      - server: wg.example.com
+        port: 51820
+        public-key: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb=
+        allowed-ips: ["0.0.0.0/0"]
+  - name: "Snell-01"
+    type: snell
+    server: sn.example.com
+    port: 8443
+    psk: spass
+    version: 4
+"#;
+    let nodes = parse_subscription_content(yaml).unwrap();
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0].protocol, "anytls");
+    assert_eq!(nodes[1].protocol, "wireguard");
+    assert_eq!(nodes[1].server, "wg.example.com");
+    assert_eq!(nodes[1].port, 51820);
+    assert_eq!(nodes[2].protocol, "snell");
+    // 原样保留未知字段
+    assert_eq!(nodes[1].outbound["private-key"], json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa="));
+  }
+
+  #[test]
+  fn merge_proxy_provider_nodes_with_prefix() {
+    let main_yaml = r#"
+proxies:
+  - name: "主节点"
+    type: ss
+    server: main.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+proxy-providers:
+  airport-a:
+    type: http
+    url: "https://example.com/sub-a"
+    override:
+      additional-prefix: "A-"
+  airport-b:
+    type: http
+    url: "https://example.com/sub-b"
+"#;
+    let mut nodes = parse_subscription_content(main_yaml).unwrap();
+    assert_eq!(nodes.len(), 1);
+    let providers = extract_proxy_providers(main_yaml);
+    assert_eq!(providers.len(), 2);
+    let provider_body = r#"
+proxies:
+  - name: "东京"
+    type: anytls
+    server: jp.example.com
+    port: 443
+    password: apass
+  - name: "主节点"
+    type: ss
+    server: other.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+"#;
+    let added = merge_provider_nodes(&mut nodes, &providers[0], provider_body);
+    assert_eq!(added, 2);
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[1].name, "A-东京");
+    assert_eq!(nodes[1].outbound["name"], json!("A-东京"));
+    assert_eq!(nodes[2].name, "A-主节点");
+    // 无 additional-prefix 时用 provider 名作前缀
+    let added_b = merge_provider_nodes(&mut nodes, &providers[1], provider_body);
+    assert_eq!(added_b, 2);
+    assert_eq!(nodes[3].name, "airport-b-东京");
+  }
+
+  #[test]
+  fn legacy_singbox_outbound_converts_to_clash() {
+    let legacy = SubscriptionNode {
+      id: "sb_old".to_string(),
+      name: "旧VLESS".to_string(),
+      protocol: "vless".to_string(),
+      server: "us.example.com".to_string(),
+      port: 443,
+      outbound: json!({
+        "type": "vless",
+        "tag": "out_0",
+        "server": "us.example.com",
+        "server_port": 443,
+        "uuid": "11111111-2222-3333-4444-555555555555",
+        "flow": "xtls-rprx-vision",
+        "tls": {
+          "enabled": true,
+          "server_name": "sni.example.com",
+          "insecure": true,
+          "utls": { "enabled": true, "fingerprint": "chrome" },
+          "reality": { "enabled": true, "public_key": "pk", "short_id": "ab" }
+        },
+        "transport": { "type": "ws", "path": "/ws", "headers": { "Host": "cdn.example.com" } },
+        "domain_strategy": "ipv4_only"
+      }),
+      enabled: true,
+    };
+    let clash = normalize_node_proxy(&legacy).unwrap();
+    assert_eq!(clash["type"], json!("vless"));
+    assert_eq!(clash["port"], json!(443));
+    assert!(clash.get("server_port").is_none());
+    assert_eq!(clash["tls"], json!(true));
+    assert_eq!(clash["servername"], json!("sni.example.com"));
+    assert_eq!(clash["skip-cert-verify"], json!(true));
+    assert_eq!(clash["client-fingerprint"], json!("chrome"));
+    assert_eq!(clash["reality-opts"]["public-key"], json!("pk"));
+    assert_eq!(clash["network"], json!("ws"));
+    assert_eq!(clash["ws-opts"]["path"], json!("/ws"));
+    assert_eq!(clash["ws-opts"]["headers"]["Host"], json!("cdn.example.com"));
+
+    let legacy_ss = SubscriptionNode {
+      outbound: json!({
+        "type": "shadowsocks",
+        "server": "hk.example.com",
+        "server_port": 8388,
+        "method": "aes-256-gcm",
+        "password": "secret"
+      }),
+      ..legacy.clone()
+    };
+    let clash_ss = normalize_node_proxy(&legacy_ss).unwrap();
+    assert_eq!(clash_ss["type"], json!("ss"));
+    assert_eq!(clash_ss["cipher"], json!("aes-256-gcm"));
+
+    // 转换不了的旧节点必须报错，不能静默直连
+    let broken = SubscriptionNode {
+      outbound: json!({ "type": "selector", "server": "x.example.com", "server_port": 443 }),
+      ..legacy
+    };
+    assert!(normalize_node_proxy(&broken).is_err());
   }
 
   #[test]
@@ -2498,77 +3491,27 @@ default            192.168.1.1        UGScIg                en0
   }
 
   #[test]
-  fn build_singbox_test_config_injects_bypass_interface_dns_and_clash_api() {
+  fn build_mihomo_test_config_injects_interface_controller_and_secret() {
     let nodes = parse_subscription_content("ss://YWVzLTEyOC1nY206cGFzcw@hk.example.com:8388#HK").unwrap();
     let refs: Vec<&SubscriptionNode> = nodes.iter().collect();
-    let cfg = build_singbox_test_config(&refs, 19879, Some("en7"), false);
-    assert_eq!(cfg["route"]["default_interface"], json!("en7"));
-    assert_eq!(cfg["dns"]["final"], json!("direct_dns"));
-    assert_eq!(cfg["dns"]["strategy"], json!("ipv4_only"));
-    assert_eq!(cfg["outbounds"][0]["bind_interface"], json!("en7"));
-    assert_eq!(cfg["outbounds"][0]["domain_strategy"], json!("ipv4_only"));
-    assert_eq!(cfg["outbounds"][2]["tag"], json!("direct_bypass"));
-    assert_eq!(
-      cfg["experimental"]["clash_api"]["external_controller"],
-      json!("127.0.0.1:19879")
-    );
-    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
-      let tmp = std::env::temp_dir().join(format!("singbox-bypass-{}.json", uuid::Uuid::new_v4()));
-      std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
-      let status = std::process::Command::new(&bin)
-        .arg("check")
-        .arg("-c")
-        .arg(&tmp)
-        .status()
-        .unwrap();
-      let _ = std::fs::remove_file(&tmp);
-      assert!(status.success(), "sing-box check failed for test bypass config");
-    }
+    let built = build_mihomo_test_config(&refs, 19879, "s3cret", Some("en7"), false).unwrap();
+    let cfg = &built.config;
+    assert_eq!(cfg["external-controller"], json!("127.0.0.1:19879"));
+    assert_eq!(cfg["secret"], json!("s3cret"));
+    assert_eq!(cfg["proxies"][0]["interface-name"], json!("en7"));
+    assert_eq!(cfg["proxies"][0]["type"], json!("ss"));
+    assert_eq!(cfg["dns"]["enhanced-mode"], json!("normal"));
+    assert_eq!(cfg["dns"]["respect-rules"], json!(false));
+    assert_eq!(cfg["ipv6"], json!(false));
+    assert_eq!(built.proxy_names, vec!["HK".to_string()]);
 
-    let cfg_v6 = build_singbox_test_config(&refs, 19880, Some("en7"), true);
-    let expected_v6_strategy = if has_ipv4_route() { "prefer_ipv4" } else { "ipv6_only" };
-    assert_eq!(cfg_v6["dns"]["strategy"], json!(expected_v6_strategy));
-    assert_eq!(cfg_v6["outbounds"][0]["domain_strategy"], json!(expected_v6_strategy));
-
-    let dns_v6_only = build_direct_dns_block(false, false);
-    assert_eq!(dns_v6_only["final"], json!("direct_dns_v6"));
-    assert_eq!(dns_v6_only["strategy"], json!("ipv6_only"));
-    assert_eq!(dns_v6_only["servers"][0]["address"], json!("2400:3200::1"));
-
-    let cfg_direct_v6 = build_singbox_test_config(&refs, 19881, None, true);
-    assert_eq!(cfg_direct_v6["dns"]["strategy"], json!(expected_v6_strategy));
-    assert_eq!(cfg_direct_v6["dns"]["servers"][0]["detour"], json!("direct"));
-    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
-      let tmp = std::env::temp_dir().join(format!("singbox-direct-v6-{}.json", uuid::Uuid::new_v4()));
-      std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg_direct_v6).unwrap()).unwrap();
-      let status = std::process::Command::new(&bin)
-        .arg("check")
-        .arg("-c")
-        .arg(&tmp)
-        .status()
-        .unwrap();
-      let _ = std::fs::remove_file(&tmp);
-      assert!(status.success(), "sing-box check failed for direct ipv6 config");
-    }
-
-    let cfg_direct_v4 = build_singbox_test_config(&refs, 19882, None, false);
-    assert!(cfg_direct_v4.get("dns").is_some(), "direct test config should include dns");
-    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
-      let tmp = std::env::temp_dir().join(format!("singbox-direct-v4-{}.json", uuid::Uuid::new_v4()));
-      std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg_direct_v4).unwrap()).unwrap();
-      let status = std::process::Command::new(&bin)
-        .arg("check")
-        .arg("-c")
-        .arg(&tmp)
-        .status()
-        .unwrap();
-      let _ = std::fs::remove_file(&tmp);
-      assert!(status.success(), "sing-box check failed for direct ipv4 config");
-    }
+    let built_v6 = build_mihomo_test_config(&refs, 19880, "s3cret", None, true).unwrap();
+    assert_eq!(built_v6.config["ipv6"], json!(true));
+    assert!(built_v6.config["proxies"][0].get("interface-name").is_none());
   }
 
   #[test]
-  fn build_singbox_config_supports_two_hop_detour_chain() {
+  fn build_mihomo_config_supports_two_hop_dialer_chain() {
     let nodes = parse_subscription_content(
       "vless://11111111-2222-3333-4444-555555555555@relay.example.com:443?security=tls&sni=relay.example.com#Relay",
     )
@@ -2599,32 +3542,42 @@ default            192.168.1.1        UGScIg                en0
       account_uuid: "11111111-1111-4111-8111-111111111111".to_string(),
       landing_url: "socks5://user1:pass1@1.2.3.4:1080".to_string(),
     };
-    let cfg = build_singbox_config_full(
+    let built = build_mihomo_config(
       &[],
       Some(&relay_spec),
       Some(28100),
       &[(28101, &chain)],
       Some("en0"),
       false,
-    );
-    assert_eq!(cfg["outbounds"][0]["tag"], json!("out_relay"));
-    assert_eq!(cfg["outbounds"][0]["bind_interface"], json!("en0"));
-    assert_eq!(cfg["outbounds"][1]["tag"], json!("out_chain_0"));
-    assert_eq!(cfg["outbounds"][1]["detour"], json!("out_relay"));
-    assert!(cfg["outbounds"][1].get("bind_interface").is_none());
-    assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 2);
+      19091,
+      "test-secret",
+    )
+    .unwrap();
+    let cfg = &built.config;
+    assert_eq!(cfg["proxies"][0]["name"], json!("__relay__"));
+    assert_eq!(cfg["proxies"][0]["interface-name"], json!("en0"));
+    assert_eq!(cfg["proxies"][1]["name"], json!("__chain_0__"));
+    assert_eq!(cfg["proxies"][1]["dialer-proxy"], json!("__relay__"));
+    assert!(cfg["proxies"][1].get("interface-name").is_none());
+    assert_eq!(cfg["listeners"].as_array().unwrap().len(), 2);
+    assert_eq!(cfg["rules"][0], json!("IN-NAME,in_relay,__relay__"));
+    assert_eq!(cfg["rules"][1], json!("IN-NAME,in_chain_0,__chain_0__"));
 
-    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
-      let tmp = std::env::temp_dir().join(format!("singbox-chain-{}.json", uuid::Uuid::new_v4()));
-      std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    if let Ok(bin) = desktop_runtime::resolve_mihomo_binary() {
+      let dir = std::env::temp_dir().join(format!("mihomo-chain-{}", uuid::Uuid::new_v4()));
+      std::fs::create_dir_all(&dir).unwrap();
+      let tmp = dir.join("config.yaml");
+      std::fs::write(&tmp, mihomo_config_to_yaml(cfg).unwrap()).unwrap();
       let status = std::process::Command::new(&bin)
-        .arg("check")
-        .arg("-c")
+        .arg("-t")
+        .arg("-d")
+        .arg(&dir)
+        .arg("-f")
         .arg(&tmp)
         .status()
         .unwrap();
-      let _ = std::fs::remove_file(&tmp);
-      assert!(status.success(), "sing-box check failed for 2-hop chain config");
+      let _ = std::fs::remove_dir_all(&dir);
+      assert!(status.success(), "mihomo -t failed for 2-hop chain config");
     }
   }
 }

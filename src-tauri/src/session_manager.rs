@@ -6931,7 +6931,7 @@ impl SessionManager {
     let Some(pool) = store.proxy_pools.iter().find(|p| p.id == pool_id) else {
       return Ok(None);
     };
-    let sb_nodes = crate::singbox_sidecar::get_pool_local_nodes(&pool.id);
+    let sb_nodes = crate::mihomo_sidecar::get_pool_local_nodes(&pool.id);
     let mut candidates: Vec<(String, String, Url)> =
       Vec::with_capacity(pool.proxies.len() + sb_nodes.len());
     for raw in &pool.proxies {
@@ -7036,7 +7036,7 @@ impl SessionManager {
       && !resolved_single.trim().is_empty()
       && store.settings.relay_proxy.enabled
     {
-      if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&account.uuid) {
+      if let Some(chained) = crate::mihomo_sidecar::get_chained_account_proxy(&account.uuid) {
         return Ok(Some(chained));
       }
     }
@@ -7060,7 +7060,7 @@ impl SessionManager {
           parsed.push(u);
         }
       }
-      parsed.extend(crate::singbox_sidecar::get_pool_local_proxies(&pool.id));
+      parsed.extend(crate::mihomo_sidecar::get_pool_local_proxies(&pool.id));
       if !has_template && !parsed.is_empty() {
         crate::proxy_bridge::sync_pool_routes(&pool.id, &parsed, pool.dynamic_rotating);
       }
@@ -7147,7 +7147,7 @@ impl SessionManager {
     Ok(out)
   }
 
-  async fn sync_singbox_runtime(&self, app: &AppHandle) -> Result<(), String> {
+  async fn sync_mihomo_runtime(&self, app: &AppHandle) -> Result<(), String> {
     #[cfg(desktop)]
     {
       let (pools, relay_proxy, accounts) = {
@@ -7158,7 +7158,7 @@ impl SessionManager {
           locked.store.accounts.clone(),
         )
       };
-      crate::singbox_sidecar::sync_runtime(app, &pools, &relay_proxy, &accounts).await?;
+      crate::mihomo_sidecar::sync_runtime(app, &pools, &relay_proxy, &accounts).await?;
       let store_snapshot = {
         let locked = self.inner.lock().await;
         locked.store.clone()
@@ -7179,7 +7179,7 @@ impl SessionManager {
           locked.store.settings.relay_proxy.enable_ipv6,
         )
       };
-      let result = crate::singbox_sidecar::sync_runtime(&pools, enable_ipv6).await;
+      let result = crate::mihomo_sidecar::sync_runtime(&pools, enable_ipv6).await;
       let locked = self.inner.lock().await;
       for pool in &locked.store.proxy_pools {
         Self::sync_bound_pool_routes(&locked.store, &pool.id);
@@ -7233,7 +7233,7 @@ impl SessionManager {
         }
       }
       drop(locked);
-      if let Err(err) = self.sync_singbox_runtime(app).await {
+      if let Err(err) = self.sync_mihomo_runtime(app).await {
         let mut locked = self.inner.lock().await;
         locked.notice = Some(err);
       }
@@ -7285,7 +7285,7 @@ impl SessionManager {
 
     #[cfg(mobile)]
     {
-      if let Err(err) = self.sync_singbox_runtime(app).await {
+      if let Err(err) = self.sync_mihomo_runtime(app).await {
         self.inner.lock().await.notice = Some(err);
       }
       let mgr = Arc::clone(self);
@@ -8242,7 +8242,7 @@ impl SessionManager {
     };
 
     if effective_via_relay {
-      let _ = self.sync_singbox_runtime(app).await;
+      let _ = self.sync_mihomo_runtime(app).await;
     }
 
     if let (Some(specs), Some(url)) = (parsed_cookie_specs.as_ref(), url_opt.as_ref()) {
@@ -8405,7 +8405,7 @@ impl SessionManager {
       let (relay_spec, enable_ipv6) = {
         let locked = self.inner.lock().await;
         (
-          crate::singbox_sidecar::resolve_relay_outbound(
+          crate::mihomo_sidecar::resolve_relay_outbound(
             &locked.store.settings.relay_proxy,
             &locked.store.proxy_pools,
           ),
@@ -8414,7 +8414,7 @@ impl SessionManager {
       };
       let relay_spec =
         relay_spec.ok_or_else(|| "请先在「代理池」中启用并配置全局前置线路代理".to_string())?;
-      return crate::singbox_sidecar::probe_chained_proxy_temp(
+      return crate::mihomo_sidecar::probe_chained_proxy_temp(
         app,
         &relay_spec,
         &resolved,
@@ -8568,7 +8568,7 @@ impl SessionManager {
         let app_data_dir = locked.app_data_dir.clone();
         let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
         drop(locked);
-        let _ = self.sync_singbox_runtime(app).await;
+        let _ = self.sync_mihomo_runtime(app).await;
         return self
           .open_desktop_session(app, account, app_data_dir, next_seq, view_instance_id, false)
           .await;
@@ -8594,7 +8594,7 @@ impl SessionManager {
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
     if proxy_changed {
-      let _ = self.sync_singbox_runtime(app).await;
+      let _ = self.sync_mihomo_runtime(app).await;
     }
     Ok(snap)
   }
@@ -8603,7 +8603,7 @@ impl SessionManager {
     &self,
     source: &str,
   ) -> Result<Vec<SubscriptionNode>, String> {
-    crate::singbox_sidecar::fetch_subscription_nodes(source).await
+    crate::mihomo_sidecar::fetch_subscription_nodes(source).await
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -8646,7 +8646,7 @@ impl SessionManager {
       } else {
         self.inner.lock().await.store.settings.relay_proxy.enable_ipv6
       };
-      crate::singbox_sidecar::validate_subscription_nodes(&sub_nodes, effective_ipv6).await?;
+      crate::mihomo_sidecar::validate_subscription_nodes(&sub_nodes, effective_ipv6).await?;
     }
     let timezone = raw_timezone
       .map(platform::parse_account_timezone)
@@ -8826,7 +8826,7 @@ impl SessionManager {
       )
     };
 
-    if let Err(err) = self.sync_singbox_runtime(app).await {
+    if let Err(err) = self.sync_mihomo_runtime(app).await {
       let rollback_snap = {
         let mut locked = self.inner.lock().await;
         if let Some(old_pool) = prev_pool {
@@ -8855,7 +8855,7 @@ impl SessionManager {
         let _ = save_store_atomic(&locked.store_path, &locked.store);
         Self::snapshot_from_locked(&locked)
       };
-      let _ = self.sync_singbox_runtime(app).await;
+      let _ = self.sync_mihomo_runtime(app).await;
       self.emit_snapshot(app, &rollback_snap);
       return Err(err);
     }
@@ -8931,7 +8931,7 @@ impl SessionManager {
         let app_data_dir = locked.app_data_dir.clone();
         let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
         drop(locked);
-        let _ = self.sync_singbox_runtime(app).await;
+        let _ = self.sync_mihomo_runtime(app).await;
         return self
           .open_desktop_session(app, account, app_data_dir, next_seq, view_instance_id, false)
           .await;
@@ -8992,7 +8992,7 @@ impl SessionManager {
       Self::snapshot_from_locked(&locked)
     };
 
-    let _ = self.sync_singbox_runtime(app).await;
+    let _ = self.sync_mihomo_runtime(app).await;
     Ok(snap)
   }
 
@@ -9048,7 +9048,7 @@ impl SessionManager {
         enable_ipv6: next_ipv6,
       };
       if enabled
-        && crate::singbox_sidecar::resolve_relay_outbound(&next_cfg, &locked.store.proxy_pools)
+        && crate::mihomo_sidecar::resolve_relay_outbound(&next_cfg, &locked.store.proxy_pools)
           .is_none()
       {
         return Err("所选前置线路节点无效或当前代理池暂无可用节点".to_string());
@@ -9087,7 +9087,7 @@ impl SessionManager {
       Self::snapshot_from_locked(&locked)
     };
 
-    self.sync_singbox_runtime(app).await?;
+    self.sync_mihomo_runtime(app).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -9115,7 +9115,7 @@ impl SessionManager {
       self.inner.lock().await.store.settings.relay_proxy.enable_ipv6
     };
     #[cfg(mobile)]
-    crate::singbox_sidecar::validate_subscription_nodes(&sub_nodes, effective_ipv6).await?;
+    crate::mihomo_sidecar::validate_subscription_nodes(&sub_nodes, effective_ipv6).await?;
     let proxies = if has_nonempty_manual {
       Self::expand_proxy_pool_entries(raw_proxies)?
     } else {
@@ -9157,7 +9157,7 @@ impl SessionManager {
     }
 
     if has_active_sub {
-      let sub_res = crate::singbox_sidecar::test_subscription_nodes_temp(
+      let sub_res = crate::mihomo_sidecar::test_subscription_nodes_temp(
         app,
         &sub_nodes,
         bypass_tun,
@@ -9220,7 +9220,7 @@ impl SessionManager {
               Some(&acc.alias),
             ));
           }
-          for u in crate::singbox_sidecar::get_pool_local_proxies(&pool.id) {
+          for u in crate::mihomo_sidecar::get_pool_local_proxies(&pool.id) {
             unique_proxies.insert(u.to_string());
           }
           continue;
@@ -9265,7 +9265,7 @@ impl SessionManager {
     for acc in accounts {
       if let Some(pid) = acc.proxy_pool_id.as_deref() {
         if let Some(pool) = pools.iter().find(|p| p.id == pid) {
-          let sb_nodes = crate::singbox_sidecar::get_pool_local_nodes(&pool.id);
+          let sb_nodes = crate::mihomo_sidecar::get_pool_local_nodes(&pool.id);
           #[cfg(mobile)]
           if let Some(node_id) = acc.proxy_pool_node_id.as_deref()
             .map(str::trim)
@@ -10158,7 +10158,7 @@ impl SessionManager {
     }
 
     if removed_via_relay {
-      let _ = self.sync_singbox_runtime(app).await;
+      let _ = self.sync_mihomo_runtime(app).await;
     }
     Ok(self.get_snapshot().await)
   }
@@ -19994,7 +19994,7 @@ impl SessionManager {
 
     let proxy_sync_error =
       if merged_proxy_pools > 0 || (cfg!(mobile) && !proxy_changed_keys.is_empty()) {
-        self.sync_singbox_runtime(app).await.err()
+        self.sync_mihomo_runtime(app).await.err()
       } else {
         None
       };

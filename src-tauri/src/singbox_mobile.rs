@@ -1,4 +1,7 @@
-use super::{build_singbox_config_full, collect_active_pool_nodes, PoolLocalNode};
+use super::{
+  build_singbox_config_full, clash_to_singbox_outbound, collect_active_pool_nodes,
+  normalize_node_proxy, PoolLocalNode,
+};
 use crate::storage::{ProxyPool, SubscriptionNode};
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
@@ -174,6 +177,17 @@ pub async fn validate_subscription_nodes(
     .collect();
   if nodes.is_empty() {
     return Ok(());
+  }
+  // 移动端仍是 sing-box 库：mihomo 独有协议（anytls/wireguard/snell 等）明确报错，
+  // 桌面端 mihomo 可用，不要静默直连。
+  for node in &nodes {
+    let clash = normalize_node_proxy(node)?;
+    if clash_to_singbox_outbound(&clash).is_none() {
+      return Err(format!(
+        "节点「{}」的协议 {} 移动端暂不支持（桌面端 mihomo 可用），请取消勾选后保存",
+        node.name, node.protocol
+      ));
+    }
   }
   tokio::task::spawn_blocking(move || {
     let entries: Vec<_> = nodes.iter().map(|node| (0, node, false)).collect();

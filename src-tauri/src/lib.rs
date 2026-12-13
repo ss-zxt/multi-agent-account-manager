@@ -20,7 +20,7 @@ mod providers;
 mod proxy_bridge;
 mod self_hosted_sync;
 mod session_manager;
-mod singbox_sidecar;
+mod mihomo_sidecar;
 mod site_adapters;
 mod storage;
 mod sync_bundle;
@@ -3305,7 +3305,7 @@ pub fn run() {
     .expect("error while building tauri application")
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
-        singbox_sidecar::shutdown_all();
+        mihomo_sidecar::shutdown_all();
       }
       #[cfg(target_os = "macos")]
       if let tauri::RunEvent::Reopen {

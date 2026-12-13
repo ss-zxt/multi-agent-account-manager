@@ -1,5 +1,7 @@
 {
   "bundle": {
-    "externalBin": ["binaries/sing-box"]
+    "externalBin": [
+      "binaries/mihomo"
+    ]
   }
 }
