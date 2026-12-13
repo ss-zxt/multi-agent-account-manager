@@ -259,6 +259,13 @@ pub async fn is_active(api_base: &str, user_id: &str) -> Result<bool, String> {
 /// 探测本机 AliasMode 可执行文件位置。未装返回 None。
 #[cfg(desktop)]
 pub fn detect_install_path() -> Option<std::path::PathBuf> {
+  // 注册表扫描在 Windows 上可能要数秒，结果缓存一次，避免状态轮询反复扫。
+  static CACHE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+  CACHE.get_or_init(detect_install_path_uncached).clone()
+}
+
+#[cfg(desktop)]
+fn detect_install_path_uncached() -> Option<std::path::PathBuf> {
   for candidate in install_candidate_paths() {
     if candidate.is_file() {
       return Some(candidate);
@@ -487,9 +494,9 @@ pub async fn ensure_running(api_base: &str) -> AliasmodeStatus {
   for _ in 0..40 {
     #[cfg(desktop)]
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let next = status(api_base).await;
-    if next.connected {
-      return next;
+    // 轮询只探接口本身，别走 status() 全流程（安装探测/数环境都贵）。
+    if call(api_base, "/api/v1/status", &[]).await.is_ok() {
+      return status(api_base).await;
     }
   }
   let mut last = status(api_base).await;
