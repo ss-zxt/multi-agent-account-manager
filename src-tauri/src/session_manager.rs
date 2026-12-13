@@ -27931,6 +27931,55 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// Concat 视频剪辑一键接入：探测本机 Concat，写入/更新一条 MCP 扩展配置。
+  /// 只调用用户单独安装的 Concat（`concat --mcp`），不打包其程序。
+  #[cfg(desktop)]
+  pub async fn concat_connect(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Result<ManagerSnapshot, String> {
+    let path = crate::concat::detect_concat_path().ok_or_else(|| {
+      format!(
+        "未检测到 Concat，请先安装免费开源的 Concat（{}），安装后回来再点一次接入",
+        crate::concat::CONCAT_DOWNLOAD_URL
+      )
+    })?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let list = &mut locked.store.settings.mcp_servers;
+      let existing = crate::concat::find_concat_server_index(list);
+      if existing.is_none() && list.len() >= 30 {
+        return Err("最多添加 30 个 MCP 扩展".to_string());
+      }
+      let mut cfg = crate::storage::McpServerConfig {
+        id: String::new(),
+        name: crate::concat::CONCAT_SERVER_NAME.to_string(),
+        enabled: true,
+        transport: crate::storage::McpTransportKind::Stdio,
+        command: path.to_string_lossy().into_owned(),
+        args: vec!["--mcp".to_string()],
+        url: String::new(),
+        bearer_token: String::new(),
+      };
+      match existing {
+        Some(pos) => {
+          // 保留原条目 id（前端测试结果/引用不失效），其余字段刷新为最新探测结果。
+          cfg.id = list[pos].id.clone();
+          list[pos] = cfg;
+        }
+        None => {
+          cfg.id = Uuid::new_v4().hyphenated().to_string();
+          list.push(cfg);
+        }
+      }
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
   pub async fn update_computer_use_settings(
     self: &Arc<Self>,
     app: &AppHandle,

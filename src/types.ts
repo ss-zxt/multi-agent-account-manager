@@ -264,6 +264,11 @@ export interface McpToolTestResult {
   error?: string | null;
 }
 
+export interface ConcatStatus {
+  installed: boolean;
+  path?: string | null;
+}
+
 export interface AppSettings {
   minimizeToTray: boolean;
   globalShortcut: string;

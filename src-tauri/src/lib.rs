@@ -1,6 +1,7 @@
 mod aliasmode;
 #[cfg(desktop)]
 mod browser_bridge;
+mod concat;
 mod desktop_tools;
 mod group_orchestrator;
 mod group_transport;
@@ -1773,6 +1774,42 @@ async fn test_mcp_server(
 }
 
 #[tauri::command]
+async fn concat_status(webview: tauri::Webview) -> Result<concat::ConcatStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查询 Concat 状态".to_string());
+  }
+  Ok(concat::status())
+}
+
+#[tauri::command]
+async fn concat_open(webview: tauri::Webview) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开 Concat".to_string());
+  }
+  concat::open_gui()
+}
+
+#[tauri::command]
+async fn concat_connect(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以接入 Concat".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    mgr.concat_connect(&app).await
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr);
+    Err("Concat 接入仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
 async fn update_browser_bridge_config(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3263,6 +3300,9 @@ pub fn run() {
       upsert_mcp_server,
       delete_mcp_server,
       test_mcp_server,
+      concat_status,
+      concat_open,
+      concat_connect,
       pick_local_attachment_files,
       update_group_workflow,
       reset_group_thread_binding,

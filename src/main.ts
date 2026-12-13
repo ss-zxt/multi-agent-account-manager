@@ -29,6 +29,7 @@ import type {
   CachedMediaPayload,
   CommunityQrInfo,
   ComputerUseApprovalMode,
+  ConcatStatus,
   CueDirectChatRecord,
   CustomProviderRecord,
   DesktopControlProgressPayload,
@@ -299,6 +300,8 @@ type ModalMode =
       mcpTokenDraft: string;
       mcpTestingId?: string | null;
       mcpTestResults: Record<string, McpToolTestResult>;
+      concatStatus?: ConcatStatus | null;
+      concatBusy?: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -7509,6 +7512,31 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             })
             .join("");
 
+    const concatSrv = mcpServers.find(
+      (s) =>
+        s.name.trim() === "Concat 视频剪辑" ||
+        (s.transport === "stdio" &&
+          /(^|[\\/])concat(\.exe)?$/i.test(s.command.trim()) &&
+          s.args.includes("--mcp"))
+    );
+    const concatSt = bModal.concatStatus;
+    const concatStatusRowHtml = `
+        <div class="modal-hint">
+          ${
+            concatSt == null
+              ? tHtml("正在检测本机 Concat…")
+              : concatSt.installed
+                ? `${tHtml("已检测到 Concat：")}${escapeHtml(concatSt.path ?? "")}`
+                : tHtml("未检测到 Concat。Concat 是免费开源的本地剪辑软件，需先单独安装，叠号只调用它、不打包其程序。")
+          }
+          ${
+            concatSt?.installed
+              ? `<button class="mini-btn" id="concat-open-btn" type="button" ${saving || bModal.concatBusy ? "disabled" : ""}>${tHtml("打开 Concat")}</button>`
+              : concatSt
+                ? `<button class="mini-btn" id="concat-download-btn" type="button">${tHtml("下载 Concat")}</button>`
+                : ""
+          }
+        </div>`;
     const mcpTabHtml = `
       <div class="mcp-section-box">
         <div class="mcp-section-head">
@@ -7544,7 +7572,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <button class="skill-preset-chip" data-mcp-preset="playwright" type="button">+ Playwright ${tHtml("浏览器")}</button>
           <button class="skill-preset-chip" data-mcp-preset="filesystem" type="button">+ ${tHtml("桌面文件")}</button>
           <button class="skill-preset-chip" data-mcp-preset="http" type="button">+ HTTP MCP</button>
+          <button class="skill-preset-chip" id="concat-connect-btn" type="button" ${saving || bModal.concatBusy ? "disabled" : ""}>${concatSrv ? `✓ Concat ${tHtml("视频剪辑（已接入）")}` : bModal.concatBusy ? tHtml("正在接入 Concat…") : `+ Concat ${tHtml("视频剪辑")}`}</button>
         </div>
+        ${concatStatusRowHtml}
         <div class="cu-grid-row">
           <div class="cu-field">
             <input id="mcp-srv-name" class="modal-input" maxlength="40" placeholder="${tHtml("扩展名称（如：Playwright）")}" value="${escapeHtml(bModal.mcpNameDraft)}" ${saving ? "disabled" : ""} />
@@ -10985,13 +11015,15 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" = "model"
   await setModal(targetModal);
   if (!isMobilePlatform(snapshot?.platform)) {
     try {
-      const [perms, mcpSt] = await Promise.all([
+      const [perms, mcpSt, concatSt] = await Promise.all([
         invoke<DesktopPermissionStatus>("check_desktop_control_permissions"),
         invoke<LocalMcpStatus>("get_local_mcp_status"),
+        invoke<ConcatStatus>("concat_status").catch(() => null),
       ]);
       if (modal === targetModal) {
         targetModal.cuPerms = perms;
         targetModal.localMcpStatus = mcpSt;
+        targetModal.concatStatus = concatSt;
         targetModal.localMcpEnabledDraft = mcpSt.enabled;
         targetModal.localMcpPortDraft = mcpSt.port;
         rerenderPreservingScroll();
@@ -19556,6 +19588,78 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.error = undefined;
       rerenderPreservingScroll();
     });
+  });
+
+  document.querySelector("#concat-connect-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "brain" || cur.saving || cur.concatBusy) return;
+    const already = (state.settings.mcpServers ?? []).some(
+      (s) =>
+        s.name.trim() === "Concat 视频剪辑" ||
+        (s.transport === "stdio" &&
+          /(^|[\\/])concat(\.exe)?$/i.test(s.command.trim()) &&
+          s.args.includes("--mcp"))
+    );
+    if (already) {
+      showInlineNotice(t("Concat 已接入，可在下方列表测试连接或停用"));
+      return;
+    }
+    cur.concatBusy = true;
+    cur.error = undefined;
+    rerenderPreservingScroll();
+    try {
+      const st = await invoke<ConcatStatus>("concat_status");
+      if (modal === cur) cur.concatStatus = st;
+      if (!st.installed) {
+        if (modal === cur) {
+          cur.error = t("未检测到 Concat，请先安装免费开源的 Concat，安装后回来再点一次接入");
+        }
+        return;
+      }
+      snapshot = await invoke<ManagerSnapshot>("concat_connect");
+      const srv = (snapshot.settings.mcpServers ?? []).find(
+        (s) => s.name.trim() === "Concat 视频剪辑"
+      );
+      if (modal === cur) {
+        showInlineNotice(t("Concat 已接入，内置大脑可以直接剪辑视频了"));
+        if (srv && !cur.mcpTestingId) {
+          cur.mcpTestingId = srv.id;
+          rerenderPreservingScroll();
+          try {
+            const res = await invoke<McpToolTestResult>("test_mcp_server", { config: srv });
+            if (modal === cur) cur.mcpTestResults[srv.id] = res;
+          } catch (err) {
+            if (modal === cur) {
+              cur.mcpTestResults[srv.id] = { ok: false, tools: [], error: String(err) };
+            }
+          } finally {
+            cur.mcpTestingId = null;
+          }
+        }
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      cur.concatBusy = false;
+      if (modal === cur) rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelector("#concat-open-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "brain") return;
+    try {
+      await invoke("concat_open");
+    } catch (err) {
+      if (modal === cur) {
+        cur.error = String(err);
+        rerenderPreservingScroll();
+      }
+    }
+  });
+
+  document.querySelector("#concat-download-btn")?.addEventListener("click", () => {
+    void invoke("open_external_url", { url: "https://concatapp.com/" }).catch(() => {});
   });
 
   document.querySelector<HTMLSelectElement>("#mcp-srv-transport")?.addEventListener("change", (ev) => {
