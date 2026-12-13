@@ -50,6 +50,7 @@ function findExtractedBinary(dir) {
       if (found) return found;
     } else if (
       entry.name.toLowerCase().startsWith("mihomo") &&
+      !/\.(zip|gz|tar|tgz)$/i.test(entry.name) &&
       statSync(full).size > 1024 * 1024
     ) {
       return full;
