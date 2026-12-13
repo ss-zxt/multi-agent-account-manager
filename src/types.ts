@@ -291,6 +291,23 @@ export interface AppSettings {
   mcpServers?: McpServerConfig[];
   localMcp?: LocalMcpServerConfig;
   providerOrder?: string[];
+  aliasmodeEnabled?: boolean;
+  aliasmodeApiBase?: string;
+  aliasmodeCloseOnSwitch?: boolean;
+}
+
+export interface AliasmodeStatus {
+  connected: boolean;
+  profileCount: number;
+  message: string;
+}
+
+export interface AliasmodeProfile {
+  userId: string;
+  name: string;
+  groupId: string;
+  serialNumber: string;
+  active: boolean;
 }
 
 export interface AiReplyNotificationPayload {
@@ -383,6 +400,9 @@ export interface AccountRecord {
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
   lightweightChat?: boolean;
+  aliasmodeEnabled?: boolean;
+  aliasmodeProfileId?: string | null;
+  aliasmodeProfileName?: string | null;
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
 }

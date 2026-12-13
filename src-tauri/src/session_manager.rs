@@ -8219,6 +8219,9 @@ impl SessionManager {
         cookie_expires_at_ms: None,
         cookie_session_only: false,
         lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
+        aliasmode_enabled: false,
+        aliasmode_profile_id: None,
+        aliasmode_profile_name: None,
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
       };
@@ -13097,7 +13100,13 @@ impl SessionManager {
   }
 
   fn uses_native_direct_stage(acc: &AccountRecord) -> bool {
-    acc.provider_id.is_cue()
+    (cfg!(desktop)
+      && acc.aliasmode_enabled
+      && acc
+        .aliasmode_profile_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty()))
+      || acc.provider_id.is_cue()
       || acc.provider_id.is_xiaodou()
       || (acc.provider_id.is_dot() && (!cfg!(desktop) || acc.lightweight_chat))
       || (acc.auth_state == AuthState::Authenticated
@@ -13729,6 +13738,260 @@ impl SessionManager {
       }
     }
     Ok(snap)
+  }
+
+  // ---- AliasMode 环境后端（第一期） ----
+
+  async fn aliasmode_api_base(&self) -> String {
+    let locked = self.inner.lock().await;
+    locked.store.settings.aliasmode_api_base.clone()
+  }
+
+  pub async fn aliasmode_status(&self) -> crate::aliasmode::AliasmodeStatus {
+    let api_base = self.aliasmode_api_base().await;
+    crate::aliasmode::status(&api_base).await
+  }
+
+  pub async fn aliasmode_list_profiles(
+    &self,
+  ) -> Result<Vec<crate::aliasmode::AliasmodeProfile>, String> {
+    let api_base = self.aliasmode_api_base().await;
+    crate::aliasmode::list_profiles(&api_base).await
+  }
+
+  /// 绑定 / 解绑账号的 AliasMode 环境。enabled=true 时必须带 profile_id，
+  /// 同时关掉轻量协议模式（三选一互斥，由前端保证、后端兜底）。
+  pub async fn aliasmode_set_account_binding(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    enabled: bool,
+    profile_id: Option<String>,
+    profile_name: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let clean_id = profile_id
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty());
+    let clean_name = profile_name
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty());
+    if enabled && clean_id.is_none() {
+      return Err("请先选择要绑定的 AliasMode 环境".to_string());
+    }
+    let key = AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: uuid.clone(),
+    };
+    let (is_active, snap) = {
+      let mut locked = self.inner.lock().await;
+      if enabled && !locked.store.settings.aliasmode_enabled {
+        return Err("请先在设置里开启 AliasMode 环境后端".to_string());
+      }
+      let idx = locked
+        .store
+        .accounts
+        .iter()
+        .position(|a| a.provider_id == provider_id && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+      let acc = &mut locked.store.accounts[idx];
+      acc.aliasmode_enabled = enabled;
+      if enabled {
+        acc.aliasmode_profile_id = clean_id;
+        acc.aliasmode_profile_name = clean_name;
+        acc.lightweight_chat = false;
+      }
+      // 解绑时保留 profile_id/name，下次重新启用可直接恢复绑定。
+      let alias = locked.store.accounts[idx].alias.clone();
+      let env_name = locked.store.accounts[idx]
+        .aliasmode_profile_name
+        .clone()
+        .unwrap_or_else(|| "所选环境".to_string());
+      let is_active = locked
+        .active_slot
+        .as_ref()
+        .is_some_and(|s| s.account_key == key);
+      #[cfg(desktop)]
+      if enabled {
+        if let Some(entry) = locked.warm_pool.remove(&key) {
+          Self::close_warm_entry(app, entry);
+        }
+        if is_active {
+          Self::apply_desktop_layout_locked(app, &locked);
+        }
+      }
+      locked.notice = Some(if enabled {
+        format!("已将「{alias}」绑定到 AliasMode 环境「{env_name}」")
+      } else {
+        format!("已解除「{alias}」的 AliasMode 环境绑定")
+      });
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      self.mark_store_dirty();
+      (is_active, Self::snapshot_from_locked(&locked))
+    };
+    self.emit_snapshot(app, &snap);
+    if is_active {
+      // 当前账号运行方式变了：强制重走切换（启用则启动环境，解绑则建回 WebView）。
+      return self.switch_account_internal(app, key, true).await;
+    }
+    Ok(snap)
+  }
+
+  /// 手动打开账号绑定的 AliasMode 环境（状态卡「打开环境」按钮）。
+  pub async fn aliasmode_open_account(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let (api_base, profile_id, env_name) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+      let profile_id = acc
+        .aliasmode_profile_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| "该账号尚未绑定 AliasMode 环境".to_string())?;
+      (
+        locked.store.settings.aliasmode_api_base.clone(),
+        profile_id,
+        acc.aliasmode_profile_name
+          .clone()
+          .unwrap_or_else(|| "环境".to_string()),
+      )
+    };
+    // HTTP 请求在锁外执行。
+    crate::aliasmode::start_profile(&api_base, &profile_id).await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(format!("已打开 AliasMode 环境「{env_name}」"));
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  /// 手动关闭账号绑定的 AliasMode 环境（状态卡「关闭环境」按钮）。
+  pub async fn aliasmode_close_account(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let (api_base, profile_id, env_name) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+      let profile_id = acc
+        .aliasmode_profile_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| "该账号尚未绑定 AliasMode 环境".to_string())?;
+      (
+        locked.store.settings.aliasmode_api_base.clone(),
+        profile_id,
+        acc.aliasmode_profile_name
+          .clone()
+          .unwrap_or_else(|| "环境".to_string()),
+      )
+    };
+    crate::aliasmode::stop_profile(&api_base, &profile_id).await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(format!("已关闭 AliasMode 环境「{env_name}」"));
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  /// 保存 AliasMode 全局设置（总开关 / 接口地址 / 切走关闭）。
+  pub async fn aliasmode_update_settings(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    enabled: bool,
+    api_base: &str,
+    close_on_switch: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean_base = crate::aliasmode::normalize_api_base(api_base)?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let previous = locked.store.settings.clone();
+      locked.store.settings.aliasmode_enabled = enabled;
+      locked.store.settings.aliasmode_api_base = clean_base;
+      locked.store.settings.aliasmode_close_on_switch = close_on_switch;
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        locked.store.settings = previous;
+        return Err(err);
+      }
+      self.mark_store_dirty();
+      locked.notice = Some(if enabled {
+        "已开启 AliasMode 环境后端".to_string()
+      } else {
+        "已关闭 AliasMode 环境后端".to_string()
+      });
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  /// 切账号时的 AliasMode 副作用（后台执行，不阻断切换）：
+  /// 进入 AliasMode 账号自动启动环境；切走时按设置决定是否关闭上一个环境。
+  /// 调用前已释放 inner 锁；失败只写 notice 并推送快照。
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  fn aliasmode_on_switch(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    prev_profile_id: Option<String>,
+    target_profile_id: Option<String>,
+    close_on_switch: bool,
+  ) {
+    if prev_profile_id.is_none() && target_profile_id.is_none() {
+      return;
+    }
+    // 同一环境不关再开。
+    let stop_id = if close_on_switch {
+      prev_profile_id.filter(|id| Some(id) != target_profile_id.as_ref())
+    } else {
+      None
+    };
+    if stop_id.is_none() && target_profile_id.is_none() {
+      return;
+    }
+    let mgr = Arc::clone(self);
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+      let api_base = mgr.aliasmode_api_base().await;
+      if let Some(id) = stop_id {
+        let _ = crate::aliasmode::stop_profile(&api_base, &id).await;
+      }
+      if let Some(id) = target_profile_id {
+        if let Err(err) = crate::aliasmode::start_profile(&api_base, &id).await {
+          let snap = {
+            let mut locked = mgr.inner.lock().await;
+            locked.notice = Some(format!("AliasMode 环境启动失败：{err}"));
+            Self::snapshot_from_locked(&locked)
+          };
+          mgr.emit_snapshot(&app_bg, &snap);
+        }
+      }
+    });
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -18720,6 +18983,10 @@ impl SessionManager {
           }
         })
         .map(|mut cloned| {
+          // AliasMode 环境绑定是本机特有信息，永远不进同步包。
+          cloned.aliasmode_enabled = false;
+          cloned.aliasmode_profile_id = None;
+          cloned.aliasmode_profile_name = None;
           if !include_proxy {
             cloned.proxy_url = None;
             cloned.proxy_via_relay = false;
@@ -19297,6 +19564,10 @@ impl SessionManager {
             rec.proxy_session_nonce = None;
           }
           rec.timezone = tz_valid;
+          // 同步包里的 AliasMode 绑定不导入（本机环境编号在另一台电脑上无意义）。
+          rec.aliasmode_enabled = false;
+          rec.aliasmode_profile_id = None;
+          rec.aliasmode_profile_name = None;
           rec.auth_state = AuthState::Unknown;
           rec.cookie_expires_at_ms = None;
           rec.cookie_session_only = false;
@@ -22674,6 +22945,37 @@ impl SessionManager {
           }
         }
       }
+    }
+
+    // AliasMode 环境后端：进入绑定账号自动启动环境，切走按设置关闭（后台执行，不阻断切换）。
+    #[cfg(desktop)]
+    {
+      let (prev_profile_id, target_profile_id, close_on_switch) = {
+        let locked = self.inner.lock().await;
+        let profile_of = |k: &AccountKey| {
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == k.provider_id && a.uuid == k.uuid)
+            .filter(|a| a.aliasmode_enabled)
+            .and_then(|a| a.aliasmode_profile_id.clone())
+            .filter(|id| !id.trim().is_empty())
+        };
+        let prev = locked
+          .active_slot
+          .as_ref()
+          .map(|s| s.account_key.clone())
+          .filter(|k| *k != key)
+          .and_then(|k| profile_of(&k));
+        let target = if locked.store.settings.aliasmode_enabled {
+          profile_of(&key)
+        } else {
+          None
+        };
+        (prev, target, locked.store.settings.aliasmode_close_on_switch)
+      };
+      self.aliasmode_on_switch(app, prev_profile_id, target_profile_id, close_on_switch);
     }
 
     let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -36289,6 +36591,9 @@ mod tests {
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,
+      aliasmode_enabled: false,
+      aliasmode_profile_id: None,
+      aliasmode_profile_name: None,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
     }

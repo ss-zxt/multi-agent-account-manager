@@ -14,6 +14,10 @@ fn default_true() -> bool {
   true
 }
 
+pub fn default_aliasmode_api_base() -> String {
+  "http://127.0.0.1:50400".to_string()
+}
+
 fn default_relay_hops() -> u8 {
   2
 }
@@ -588,6 +592,12 @@ pub struct AppSettings {
   pub local_mcp: LocalMcpServerConfig,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub provider_order: Vec<String>,
+  #[serde(default)]
+  pub aliasmode_enabled: bool,
+  #[serde(default = "default_aliasmode_api_base")]
+  pub aliasmode_api_base: String,
+  #[serde(default)]
+  pub aliasmode_close_on_switch: bool,
 }
 
 impl Default for AppSettings {
@@ -619,6 +629,9 @@ impl Default for AppSettings {
       mcp_servers: Vec::new(),
       local_mcp: LocalMcpServerConfig::default(),
       provider_order: Vec::new(),
+      aliasmode_enabled: false,
+      aliasmode_api_base: default_aliasmode_api_base(),
+      aliasmode_close_on_switch: false,
     }
   }
 }
@@ -763,6 +776,12 @@ pub struct AccountRecord {
   pub cookie_session_only: bool,
   #[serde(default)]
   pub lightweight_chat: bool,
+  #[serde(default)]
+  pub aliasmode_enabled: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub aliasmode_profile_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub aliasmode_profile_name: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub cue_agents: Vec<CueAgentProfile>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1557,6 +1576,25 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("lightweight_chat"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+      let aliasmode_enabled = item_obj
+        .get("aliasmodeEnabled")
+        .or_else(|| item_obj.get("aliasmode_enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let aliasmode_profile_id = item_obj
+        .get("aliasmodeProfileId")
+        .or_else(|| item_obj.get("aliasmode_profile_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let aliasmode_profile_name = item_obj
+        .get("aliasmodeProfileName")
+        .or_else(|| item_obj.get("aliasmode_profile_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
       if cookie_expires_at_ms.is_some() {
         cookie_session_only = false;
       }
@@ -1641,6 +1679,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         cookie_expires_at_ms,
         cookie_session_only,
         lightweight_chat,
+        aliasmode_enabled,
+        aliasmode_profile_id,
+        aliasmode_profile_name,
         cue_agents,
         active_cue_agent_uid,
       });
@@ -2111,6 +2152,29 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
           dirty = true;
         }
       }
+    }
+    if let Some(enabled) = settings_obj
+      .get("aliasmodeEnabled")
+      .or_else(|| settings_obj.get("aliasmode_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.aliasmode_enabled = enabled;
+    }
+    if let Some(base) = settings_obj
+      .get("aliasmodeApiBase")
+      .or_else(|| settings_obj.get("aliasmode_api_base"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      settings.aliasmode_api_base = base.to_string();
+    }
+    if let Some(close_on_switch) = settings_obj
+      .get("aliasmodeCloseOnSwitch")
+      .or_else(|| settings_obj.get("aliasmode_close_on_switch"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.aliasmode_close_on_switch = close_on_switch;
     }
   }
 

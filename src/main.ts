@@ -21,6 +21,8 @@ import "./styles.css";
 import type {
   AccountKey,
   AccountRecord,
+  AliasmodeProfile,
+  AliasmodeStatus,
   AiReplyNotificationPayload,
   BrowserBridgeStatus,
   BrowserBridgeUpdateResponse,
@@ -96,6 +98,11 @@ type AccountDraft = {
   proxyTestResult?: ProxyTestResult | null;
   confirmClear?: boolean;
   lightweightChat?: boolean;
+  runMode?: "web" | "lightweight" | "aliasmode";
+  aliasmodeProfileId?: string;
+  aliasmodeProfiles?: AliasmodeProfile[] | null;
+  aliasmodeProfilesLoading?: boolean;
+  aliasmodeProfilesError?: string;
 };
 
 const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
@@ -374,6 +381,11 @@ type ModalMode =
       imWechatQr?: ImWechatQrStartResult | null;
       imWechatQrStatus?: string | null;
       imWechatQrPolling?: boolean;
+      aliasmodeEnabled: boolean;
+      aliasmodeApiBase: string;
+      aliasmodeCloseOnSwitch: boolean;
+      aliasmodeStatus?: AliasmodeStatus | null;
+      aliasmodeChecking?: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -1195,6 +1207,11 @@ function renderUnreadBadgeHtml(count: number, cls = "wx-unread-badge"): string {
 }
 
 let cueStageBusy = false;
+// AliasMode 状态卡：当前账号环境运行状态（key = providerId:uuid:profileId）
+let aliasmodeStageKey = "";
+let aliasmodeStageActive: boolean | null = null;
+let aliasmodeStageBusy = false;
+let aliasmodeStageError = "";
 let cueTokenDraft = "";
 let cueStageError = "";
 let cueShowTokenPaste = false;
@@ -3431,7 +3448,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
-              <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
+              <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${isAliasmodeAccount(acc) && aliasmodeGlobalEnabled(state) ? t(" · 环境") : lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -4171,7 +4188,7 @@ function renderDesktopDetailDrawer(
             <span class="wx-drawer-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
             <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
           </div>
-          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "xiaodou" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
+          <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${isAliasmodeAccount(acc) ? t("AliasMode 环境") : acc.providerId === "cue" || acc.providerId === "xiaodou" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
         </div>
@@ -5662,7 +5679,9 @@ async function callCommand(
         modal.kind === "group-knowledge") ||
       ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
         (modal.kind === "external-agents" || modal.kind === "brain")) ||
-      (cmd === "update_app_settings" && modal.kind === "settings")
+      ((cmd === "update_app_settings" || cmd === "aliasmode_update_settings") &&
+        modal.kind === "settings") ||
+      (cmd === "aliasmode_set_account_binding" && modal.kind === "rename")
     ) {
       modal.error = String(err);
     } else if (snapshot) {
@@ -6584,6 +6603,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
 
     const integrationsTabHtml = !isMobile
       ? `
+      <div class="setting-field aliasmode-settings-card">
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("AliasMode 环境后端（指纹浏览器环境打开账号）")}</span>
+          <span class="shortcut-status-pill ${modal.aliasmodeStatus?.connected ? "ok" : modal.aliasmodeStatus ? "err" : ""}">${escapeHtml(modal.aliasmodeChecking ? t("检测中...") : modal.aliasmodeStatus ? (modal.aliasmodeStatus.connected ? t("已连接 · {0} 个环境", modal.aliasmodeStatus.profileCount) : t("未连接")) : t("未检测"))}</span>
+        </div>
+        <label class="setting-row" for="modal-aliasmode-enabled-checkbox">
+          <span class="setting-label">${tHtml("启用 AliasMode 环境后端（账号可绑定本机 AliasMode 环境打开）")}</span>
+          <input id="modal-aliasmode-enabled-checkbox" class="setting-checkbox" type="checkbox" ${modal.aliasmodeEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+        <div class="setting-field-head">
+          <label class="modal-desc" for="modal-aliasmode-api-base-input">${tHtml("本机接口地址（仅 127.0.0.1 / localhost）")}</label>
+          <button id="modal-aliasmode-check-btn" class="btn mini-test-btn" type="button" ${saving || modal.aliasmodeChecking ? "disabled" : ""}>${modal.aliasmodeChecking ? t("检测中...") : t("重新检测")}</button>
+        </div>
+        <input id="modal-aliasmode-api-base-input" class="modal-input" maxlength="128" placeholder="http://127.0.0.1:50400" value="${escapeHtml(modal.aliasmodeApiBase)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
+        <label class="setting-row" for="modal-aliasmode-close-on-switch-checkbox">
+          <span class="setting-label">${tHtml("切走账号时关闭其 AliasMode 环境（关 = 保活，回来秒开）")}</span>
+          <input id="modal-aliasmode-close-on-switch-checkbox" class="setting-checkbox" type="checkbox" ${modal.aliasmodeCloseOnSwitch ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+        ${modal.aliasmodeStatus && !modal.aliasmodeStatus.connected ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(modal.aliasmodeStatus.message))}</div>` : `<div class="modal-hint">${tHtml("使用前请先打开 AliasMode（本地模式无需登录账号）；在 AliasMode 里新建环境后，账号设置里刷新环境列表即可绑定。")}</div>`}
+      </div>
       <div class="setting-field bridge-settings-card">
         <div class="setting-field-head">
           <span class="modal-desc">${tHtml("Chrome 浏览器伴侣（多账号操控 Chrome）")}</span>
@@ -6834,12 +6873,80 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ).join("")}
           </div>
           <div class="modal-hint">${platform === "windows" ? t("通过 WebView2 原生接口按账号独立生效，留空则使用系统时区。") : t("文档加载前注入该账号独立页面，支持夏令时，留空则使用系统时区。")}</div>
-          ${!creating && (currentAcc?.providerId === "hark" || currentAcc?.providerId === "muse" || (currentAcc?.providerId === "dot" && !isMobilePlatform(platform))) ? `
+          ${(() => {
+            if (creating || !currentAcc) return "";
+            const supportsLightweight =
+              currentAcc.providerId === "hark" ||
+              currentAcc.providerId === "muse" ||
+              (currentAcc.providerId === "dot" && !isMobilePlatform(platform));
+            const supportsAliasmode = aliasmodeGlobalEnabled(state) && !isMobilePlatform(platform);
+            if (!supportsAliasmode) {
+              return supportsLightweight
+                ? `
             <label class="modal-check-row">
               <input id="modal-lightweight-toggle" class="setting-checkbox" type="checkbox" ${modal.lightweightChat ? "checked" : ""} ${saving ? "disabled" : ""} />
               <span>${tHtml("原生轻量单聊模式（直接用协议卡片对话并释放右侧 WebView 内存；遇到授权确认或复杂网页操作时可随时切回网页端）")}</span>
-            </label>
-          ` : ""}
+            </label>`
+                : "";
+            }
+            const runMode =
+              modal.runMode ??
+              (isAliasmodeAccount(currentAcc)
+                ? "aliasmode"
+                : modal.lightweightChat
+                  ? "lightweight"
+                  : "web");
+            const profiles = modal.aliasmodeProfiles ?? null;
+            const selectedProfileId = modal.aliasmodeProfileId ?? currentAcc.aliasmodeProfileId ?? "";
+            const occupiedBy = (profileId: string) =>
+              state.accounts
+                .filter(
+                  (a) =>
+                    a.aliasmodeEnabled &&
+                    a.aliasmodeProfileId === profileId &&
+                    !(a.providerId === currentAcc.providerId && a.uuid === currentAcc.uuid)
+                )
+                .map((a) => localizeAccountAlias(a.alias));
+            const profileOptions = (profiles ?? [])
+              .map((prof) => {
+                const occupied = occupiedBy(prof.userId);
+                const suffix = [
+                  prof.active ? t("运行中") : "",
+                  occupied.length > 0 ? t("已被「{0}」绑定", occupied.join("、")) : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                return `<option value="${escapeHtml(prof.userId)}" ${selectedProfileId === prof.userId ? "selected" : ""}>${escapeHtml(prof.name)}${suffix ? `（${escapeHtml(suffix)}）` : ""}</option>`;
+              })
+              .join("");
+            const boundMissing =
+              selectedProfileId &&
+              profiles !== null &&
+              !profiles.some((prof) => prof.userId === selectedProfileId);
+            return `
+            <label class="modal-desc">${tHtml("运行方式")}</label>
+            <div class="preset-chips" role="radiogroup" aria-label="${tHtml("运行方式")}">
+              <label class="modal-check-row"><input type="radio" name="modal-run-mode" class="modal-run-mode-radio" value="web" ${runMode === "web" ? "checked" : ""} ${saving ? "disabled" : ""} /><span>${tHtml("内置网页隔离")}</span></label>
+              ${supportsLightweight ? `<label class="modal-check-row"><input type="radio" name="modal-run-mode" class="modal-run-mode-radio" value="lightweight" ${runMode === "lightweight" ? "checked" : ""} ${saving ? "disabled" : ""} /><span>${tHtml("轻量原生协议")}</span></label>` : ""}
+              <label class="modal-check-row"><input type="radio" name="modal-run-mode" class="modal-run-mode-radio" value="aliasmode" ${runMode === "aliasmode" ? "checked" : ""} ${saving ? "disabled" : ""} /><span>${tHtml("AliasMode 环境")}</span></label>
+            </div>
+            ${runMode === "aliasmode" ? `
+              <label class="modal-desc" for="modal-aliasmode-profile-select">${tHtml("绑定 AliasMode 环境")}</label>
+              <div class="proxy-input-row">
+                <select id="modal-aliasmode-profile-select" class="modal-input modal-select" ${saving || modal.aliasmodeProfilesLoading ? "disabled" : ""}>
+                  <option value="" ${!selectedProfileId ? "selected" : ""}>${tHtml("请选择环境")}</option>
+                  ${boundMissing ? `<option value="${escapeHtml(selectedProfileId)}" selected>${escapeHtml(currentAcc.aliasmodeProfileName ?? selectedProfileId)}（${tHtml("已不存在，请重新选择")}）</option>` : ""}
+                  ${profileOptions}
+                </select>
+                <button id="modal-aliasmode-refresh-btn" class="btn mini-test-btn" type="button" ${saving || modal.aliasmodeProfilesLoading ? "disabled" : ""}>${modal.aliasmodeProfilesLoading ? t("刷新中...") : t("刷新环境列表")}</button>
+              </div>
+              ${modal.aliasmodeProfilesError ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(modal.aliasmodeProfilesError))}</div>` : ""}
+              ${profiles !== null && profiles.length === 0 && !modal.aliasmodeProfilesError ? `<div class="modal-hint">${tHtml("还没有可绑定的环境。先在 AliasMode 里点「新建环境」创建，再回来点「刷新环境列表」。")}</div>` : ""}
+              ${profiles === null && !modal.aliasmodeProfilesLoading && !modal.aliasmodeProfilesError ? `<div class="modal-hint">${tHtml("点「刷新环境列表」拉取本机 AliasMode 环境；在 AliasMode 里新建环境后，回来刷新即可绑定，不用重启叠号。")}</div>` : ""}
+              <div class="modal-hint">${tHtml("选 AliasMode 环境后，这个账号在独立指纹浏览器窗口里打开，代理用环境自带的；叠号右侧显示状态卡。")}</div>
+            ` : ""}
+            `;
+          })()}
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           <div class="cookie-import-section">
             <label class="modal-desc" for="modal-cookie-import-input">${creating ? t("导入 Cookie（可选，支持从 Chrome 等浏览器登录后粘贴）") : t("导入 Cookie（支持从 Chrome 等浏览器登录后粘贴）")}</label>
@@ -8734,7 +8841,7 @@ function renderAccountRowHtml(
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
             ${proxyBadgeHtml}
-            ${(acc.providerId === "hark" || acc.providerId === "muse" || acc.providerId === "dot") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
+            ${isAliasmodeAccount(acc) && aliasmodeGlobalEnabled(state) ? `<span class="proxy-badge aliasmode-pill" title="${tHtml("在 AliasMode 环境中打开：{0}", escapeHtml(acc.aliasmodeProfileName ?? ""))}">${tHtml("环境")}</span>` : (acc.providerId === "hark" || acc.providerId === "muse" || acc.providerId === "dot") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
             ${shortcutHint}
             ${timezoneBadgeHtml}
             ${alertBadgeHtml}
@@ -8954,7 +9061,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
-              <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
+              <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${isAliasmodeAccount(acc) && aliasmodeGlobalEnabled(state) ? t(" · 环境") : lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -9528,8 +9635,104 @@ function renderDesktopControlFloatingBar(): string {
   `;
 }
 
+function isAliasmodeAccount(acc: AccountRecord | undefined): boolean {
+  return Boolean(
+    acc &&
+      !isMobilePlatform(snapshot?.platform) &&
+      acc.aliasmodeEnabled &&
+      (acc.aliasmodeProfileId ?? "").trim()
+  );
+}
+
+function aliasmodeGlobalEnabled(state?: ManagerSnapshot | null): boolean {
+  return Boolean((state ?? snapshot)?.settings.aliasmodeEnabled);
+}
+
+async function refreshAliasmodeStageState(acc: AccountRecord): Promise<void> {
+  const key = `${acc.providerId}:${acc.uuid}:${acc.aliasmodeProfileId ?? ""}`;
+  if (aliasmodeStageBusy) return;
+  aliasmodeStageBusy = true;
+  try {
+    const profiles = await invoke<AliasmodeProfile[]>("aliasmode_list_profiles");
+    const found = profiles.find((p) => p.userId === acc.aliasmodeProfileId);
+    aliasmodeStageKey = key;
+    aliasmodeStageActive = found ? found.active : false;
+    aliasmodeStageError = found
+      ? ""
+      : t("绑定的 AliasMode 环境不存在（可能已被删除），请在账号设置里重新绑定环境");
+  } catch (err) {
+    aliasmodeStageKey = key;
+    aliasmodeStageActive = null;
+    aliasmodeStageError = String(err);
+  } finally {
+    aliasmodeStageBusy = false;
+    if (modal.kind === "none") rerenderPreservingScroll();
+  }
+}
+
+async function loadAliasmodeProfilesForModal(
+  targetModal: Extract<ModalMode, { kind: "rename" }>
+): Promise<void> {
+  if (targetModal.aliasmodeProfilesLoading) return;
+  targetModal.aliasmodeProfilesLoading = true;
+  targetModal.aliasmodeProfilesError = undefined;
+  if (modal === targetModal) rerenderPreservingScroll();
+  try {
+    const profiles = await invoke<AliasmodeProfile[]>("aliasmode_list_profiles");
+    targetModal.aliasmodeProfiles = profiles;
+    if (
+      !targetModal.aliasmodeProfileId &&
+      targetModal.account.aliasmodeProfileId &&
+      profiles.some((prof) => prof.userId === targetModal.account.aliasmodeProfileId)
+    ) {
+      targetModal.aliasmodeProfileId = targetModal.account.aliasmodeProfileId;
+    }
+  } catch (err) {
+    targetModal.aliasmodeProfiles = [];
+    targetModal.aliasmodeProfilesError = String(err);
+  } finally {
+    targetModal.aliasmodeProfilesLoading = false;
+    if (modal === targetModal) rerenderPreservingScroll();
+  }
+}
+
+function renderAliasmodeStageCard(state: ManagerSnapshot, acc: AccountRecord): string {
+  const key = `${acc.providerId}:${acc.uuid}:${acc.aliasmodeProfileId ?? ""}`;
+  const known = aliasmodeStageKey === key;
+  const active = known ? aliasmodeStageActive : null;
+  const envName = (acc.aliasmodeProfileName ?? "").trim() || t("未命名环境");
+  const statusText = aliasmodeStageBusy && !known
+    ? t("正在查询环境状态…")
+    : active === null
+      ? t("状态未知")
+      : active
+        ? t("● 运行中")
+        : t("○ 未打开");
+  return `
+    <main class="right-placeholder">
+      <div class="stage-card aliasmode-stage-card">
+        <div class="placeholder-title">${escapeHtml(localizeAccountAlias(acc.alias))}</div>
+        <div class="placeholder-desc">${tHtml("这个账号在 AliasMode 环境里打开，聊天在弹出的浏览器窗口里进行。")}</div>
+        <div class="wx-drawer-card" style="text-align:left">
+          <div class="wx-drawer-kv"><span>${tHtml("绑定环境")}</span><strong>${escapeHtml(envName)}</strong></div>
+          <div class="wx-drawer-kv"><span>${tHtml("环境状态")}</span><strong>${escapeHtml(statusText)}</strong></div>
+          <div class="wx-drawer-kv"><span>${tHtml("代理")}</span><strong>${tHtml("环境自带，独立出口")}</strong></div>
+        </div>
+        ${known && aliasmodeStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(aliasmodeStageError))}</div>` : ""}
+        <div class="cue-stage-actions">
+          <button id="aliasmode-open-btn" class="btn primary" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${active ? tHtml("打开环境窗口") : tHtml("打开环境")}</button>
+          <button id="aliasmode-close-btn" class="btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("关闭环境")}</button>
+          <button class="btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}">${tHtml("换运行方式")}</button>
+        </div>
+        <div class="modal-hint">${aliasmodeGlobalEnabled(state) ? tHtml("环境没打开时点「打开环境」；想换绑其他环境或切回网页/轻量模式，点「换运行方式」。") : tHtml("AliasMode 总开关已关闭，切账号时不会自动启动环境；仍可手动打开，或在设置里重新开启。")}</div>
+      </div>
+    </main>
+  `;
+}
+
 function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
   if (!acc) return false;
+  if (isAliasmodeAccount(acc)) return true;
   if (acc.providerId === "cue" || acc.providerId === "xiaodou") return true;
   if (acc.providerId === "dot") return Boolean(acc.lightweightChat) || isMobilePlatform(snapshot?.platform);
   if (acc.authState !== "authenticated") return false;
@@ -10540,6 +10743,15 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
     if (activeExt) {
       return renderExternalDirectStageCard(state, activeExt, false);
     }
+  }
+
+  const activeAliasmodeAcc = state.activeAccount
+    ? state.accounts.find(
+        (a) => a.providerId === state.activeAccount?.providerId && a.uuid === state.activeAccount?.uuid
+      )
+    : undefined;
+  if (activeAliasmodeAcc && isAliasmodeAccount(activeAliasmodeAcc)) {
+    return renderAliasmodeStageCard(state, activeAliasmodeAcc);
   }
 
   if (provider.id === "cue" && state.activeAccount?.providerId === "cue") {
@@ -14814,6 +15026,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       imWechatQr: null,
       imWechatQrStatus: null,
       imWechatQrPolling: false,
+      aliasmodeEnabled: Boolean(state.settings.aliasmodeEnabled),
+      aliasmodeApiBase: state.settings.aliasmodeApiBase || "http://127.0.0.1:50400",
+      aliasmodeCloseOnSwitch: Boolean(state.settings.aliasmodeCloseOnSwitch),
+      aliasmodeStatus: null,
+      aliasmodeChecking: false,
     };
     await setModal(openingModal);
     if (!isMobilePlatform(state.platform)) {
@@ -14834,6 +15051,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         })
         .catch(() => {});
       startImStatusPolling(openingModal);
+      openingModal.aliasmodeChecking = true;
+      invoke<AliasmodeStatus>("aliasmode_status")
+        .then((st) => {
+          if (modal === openingModal && modal.kind === "settings") {
+            modal.aliasmodeStatus = st;
+            modal.aliasmodeChecking = false;
+            render();
+          }
+        })
+        .catch(() => {
+          if (modal === openingModal && modal.kind === "settings") {
+            modal.aliasmodeChecking = false;
+            render();
+          }
+        });
     }
   };
 
@@ -17543,7 +17775,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const targetPid = resolveElementProviderId(btn, provider.id);
       const acc = state.accounts.find((a) => a.providerId === targetPid && a.uuid === uuid);
       if (acc) {
-        await setModal({
+        const renameModal: Extract<ModalMode, { kind: "rename" }> = {
           kind: "rename",
           account: acc,
           draft: acc.autoAlias ? "" : acc.alias,
@@ -17554,7 +17786,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           timezoneDraft: acc.timezone ?? "",
           cookieDraft: "",
           lightweightChat: Boolean(acc.lightweightChat),
-        });
+          runMode: isAliasmodeAccount(acc)
+            ? "aliasmode"
+            : acc.lightweightChat
+              ? "lightweight"
+              : "web",
+          aliasmodeProfileId: acc.aliasmodeProfileId ?? "",
+          aliasmodeProfiles: null,
+        };
+        await setModal(renameModal);
+        // 每次打开弹窗重新拉取环境列表：在 AliasMode 里新建环境后不用重启叠号就能绑。
+        if (aliasmodeGlobalEnabled(state) && !isMobilePlatform(state.platform)) {
+          void loadAliasmodeProfilesForModal(renameModal);
+        }
       }
     });
   });
@@ -18100,6 +18344,38 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLInputElement>("#modal-protocol-transport-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.enableProtocolTransport = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-aliasmode-enabled-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.aliasmodeEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-aliasmode-close-on-switch-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.aliasmodeCloseOnSwitch = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-aliasmode-api-base-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      modal.aliasmodeApiBase = (ev.currentTarget as HTMLInputElement).value;
+    }
+  });
+  document.querySelector("#modal-aliasmode-check-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.saving || modal.aliasmodeChecking) return;
+    const currentModal = modal;
+    currentModal.aliasmodeChecking = true;
+    render();
+    try {
+      const st = await invoke<AliasmodeStatus>("aliasmode_status");
+      if (modal === currentModal) currentModal.aliasmodeStatus = st;
+    } catch (err) {
+      if (modal === currentModal) {
+        currentModal.aliasmodeStatus = { connected: false, profileCount: 0, message: String(err) };
+      }
+    } finally {
+      currentModal.aliasmodeChecking = false;
+      if (modal === currentModal) render();
     }
   });
   document.querySelector<HTMLInputElement>("#modal-reply-notification-checkbox")?.addEventListener("change", (ev) => {
@@ -19488,6 +19764,84 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.lightweightChat = (ev.target as HTMLInputElement).checked;
     });
 
+  document.querySelectorAll<HTMLInputElement>(".modal-run-mode-radio").forEach((radio) => {
+    radio.addEventListener("change", () => {
+      if (modal.kind !== "rename" || !radio.checked) return;
+      const mode = radio.value as "web" | "lightweight" | "aliasmode";
+      modal.runMode = mode;
+      modal.lightweightChat = mode === "lightweight";
+      render();
+      if (mode === "aliasmode" && modal.aliasmodeProfiles == null) {
+        void loadAliasmodeProfilesForModal(modal);
+      }
+    });
+  });
+
+  document
+    .querySelector<HTMLSelectElement>("#modal-aliasmode-profile-select")
+    ?.addEventListener("change", (ev) => {
+      if (modal.kind !== "rename") return;
+      modal.aliasmodeProfileId = (ev.target as HTMLSelectElement).value;
+    });
+
+  document.querySelector("#modal-aliasmode-refresh-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "rename" || modal.saving) return;
+    void loadAliasmodeProfilesForModal(modal);
+  });
+
+  document.querySelector("#aliasmode-open-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget as HTMLElement;
+    const providerId = btn.dataset.providerId;
+    const uuid = btn.dataset.uuid;
+    if (!providerId || !uuid || aliasmodeStageBusy) return;
+    aliasmodeStageBusy = true;
+    aliasmodeStageError = "";
+    render();
+    const ok = await callCommand("aliasmode_open_account", { providerId, uuid });
+    aliasmodeStageBusy = false;
+    const acc = snapshot?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+    if (ok && acc) {
+      aliasmodeStageKey = `${acc.providerId}:${acc.uuid}:${acc.aliasmodeProfileId ?? ""}`;
+      aliasmodeStageActive = true;
+    }
+    render();
+  });
+
+  document.querySelector("#aliasmode-close-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget as HTMLElement;
+    const providerId = btn.dataset.providerId;
+    const uuid = btn.dataset.uuid;
+    if (!providerId || !uuid || aliasmodeStageBusy) return;
+    aliasmodeStageBusy = true;
+    aliasmodeStageError = "";
+    render();
+    const ok = await callCommand("aliasmode_close_account", { providerId, uuid });
+    aliasmodeStageBusy = false;
+    const acc = snapshot?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+    if (ok && acc) {
+      aliasmodeStageKey = `${acc.providerId}:${acc.uuid}:${acc.aliasmodeProfileId ?? ""}`;
+      aliasmodeStageActive = false;
+    }
+    render();
+  });
+
+  // AliasMode 状态卡首次出现时查询一次环境运行状态。
+  if (document.querySelector("#aliasmode-open-btn") && snapshot?.activeAccount) {
+    const stageAcc = snapshot.accounts.find(
+      (a) =>
+        a.providerId === snapshot?.activeAccount?.providerId &&
+        a.uuid === snapshot?.activeAccount?.uuid
+    );
+    if (
+      stageAcc &&
+      isAliasmodeAccount(stageAcc) &&
+      aliasmodeStageKey !== `${stageAcc.providerId}:${stageAcc.uuid}:${stageAcc.aliasmodeProfileId ?? ""}` &&
+      !aliasmodeStageBusy
+    ) {
+      void refreshAliasmodeStageState(stageAcc);
+    }
+  }
+
   document
     .querySelectorAll<HTMLInputElement>(
       "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input"
@@ -19625,6 +19979,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const proxyUrl =
         supportsProxy && !proxyPoolId ? currentModal.proxyDraft.trim() : undefined;
       const timezone = currentModal.timezoneDraft.trim();
+      if (
+        currentModal.kind === "rename" &&
+        currentModal.runMode === "aliasmode" &&
+        !(currentModal.aliasmodeProfileId ?? "").trim()
+      ) {
+        currentModal.error = t(
+          "请先选择要绑定的 AliasMode 环境；没有环境时先在 AliasMode 里点「新建环境」创建，再回来刷新环境列表"
+        );
+        render();
+        return;
+      }
       currentModal.error = undefined;
       currentModal.saving = true;
       render();
@@ -19659,6 +20024,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           (currentModal.account.providerId === "hark" ||
             currentModal.account.providerId === "muse" ||
             currentModal.account.providerId === "dot") &&
+          currentModal.runMode !== "aliasmode" &&
           Boolean(currentModal.lightweightChat) !== Boolean(currentModal.account.lightweightChat)
         ) {
           saved = await callCommand("set_account_lightweight_chat", {
@@ -19666,6 +20032,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             uuid: currentModal.account.uuid,
             enabled: Boolean(currentModal.lightweightChat),
           });
+        }
+        if (
+          saved &&
+          currentModal.kind === "rename" &&
+          aliasmodeGlobalEnabled(state) &&
+          !isMobilePlatform(state.platform) &&
+          currentModal.runMode
+        ) {
+          const wantAliasmode = currentModal.runMode === "aliasmode";
+          const selectedProfileId = (currentModal.aliasmodeProfileId ?? "").trim();
+          const bindingChanged = wantAliasmode
+            ? !currentModal.account.aliasmodeEnabled ||
+              currentModal.account.aliasmodeProfileId !== selectedProfileId
+            : Boolean(currentModal.account.aliasmodeEnabled);
+          if (bindingChanged) {
+            const selectedProfile = (currentModal.aliasmodeProfiles ?? []).find(
+              (prof) => prof.userId === selectedProfileId
+            );
+            saved = await callCommand("aliasmode_set_account_binding", {
+              providerId: currentModal.account.providerId,
+              uuid: currentModal.account.uuid,
+              enabled: wantAliasmode,
+              profileId: wantAliasmode ? selectedProfileId : null,
+              profileName: wantAliasmode
+                ? (selectedProfile?.name ?? currentModal.account.aliasmodeProfileName ?? null)
+                : null,
+            });
+          }
         }
       } finally {
         currentModal.saving = false;
@@ -19684,6 +20078,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
       let saved = false;
       try {
+        const prevAliasmode = {
+          enabled: Boolean(snapshot?.settings.aliasmodeEnabled),
+          apiBase: snapshot?.settings.aliasmodeApiBase || "http://127.0.0.1:50400",
+          closeOnSwitch: Boolean(snapshot?.settings.aliasmodeCloseOnSwitch),
+        };
         const curBridge = snapshot?.settings.browserBridge;
         const bridgeChanged =
           Boolean(snapshot) &&
@@ -19720,6 +20119,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             ? currentModal.downloadDirectory
             : undefined,
         });
+        if (
+          saved &&
+          !isMobilePlatform(state.platform) &&
+          (prevAliasmode.enabled !== currentModal.aliasmodeEnabled ||
+            prevAliasmode.apiBase !== currentModal.aliasmodeApiBase.trim() ||
+            prevAliasmode.closeOnSwitch !== currentModal.aliasmodeCloseOnSwitch)
+        ) {
+          saved = await callCommand("aliasmode_update_settings", {
+            enabled: currentModal.aliasmodeEnabled,
+            apiBase: currentModal.aliasmodeApiBase.trim(),
+            closeOnSwitch: currentModal.aliasmodeCloseOnSwitch,
+          });
+        }
         if (saved && bridgeChanged) {
           try {
             const bridgeRes = await invoke<BrowserBridgeUpdateResponse>(

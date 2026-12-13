@@ -1343,6 +1343,16 @@ body,
   border-color: rgba(37, 99, 235, 0.24);
 }
 
+.aliasmode-pill {
+  background: rgba(22, 163, 74, 0.12);
+  color: #16a34a;
+  border-color: rgba(22, 163, 74, 0.28);
+}
+
+.aliasmode-stage-card .wx-drawer-card {
+  margin: 12px 0;
+}
+
 .modal-check-row {
   display: flex;
   align-items: flex-start;

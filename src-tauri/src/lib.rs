@@ -1,3 +1,4 @@
+mod aliasmode;
 #[cfg(desktop)]
 mod browser_bridge;
 mod desktop_tools;
@@ -509,6 +510,92 @@ async fn batch_set_lightweight_chat(
     return Err("仅账号管理页可以批量切换轻量模式".to_string());
   }
   mgr.batch_set_lightweight_chat(&app, enabled).await
+}
+
+#[tauri::command]
+async fn aliasmode_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<aliasmode::AliasmodeStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查询 AliasMode 状态".to_string());
+  }
+  Ok(mgr.aliasmode_status().await)
+}
+
+#[tauri::command]
+async fn aliasmode_list_profiles(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<aliasmode::AliasmodeProfile>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以列出 AliasMode 环境".to_string());
+  }
+  mgr.aliasmode_list_profiles().await
+}
+
+#[tauri::command]
+async fn aliasmode_set_account_binding(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  enabled: bool,
+  profile_id: Option<String>,
+  profile_name: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以绑定 AliasMode 环境".to_string());
+  }
+  mgr
+    .aliasmode_set_account_binding(&app, &provider_id, &uuid, enabled, profile_id, profile_name)
+    .await
+}
+
+#[tauri::command]
+async fn aliasmode_open_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开 AliasMode 环境".to_string());
+  }
+  mgr.aliasmode_open_account(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
+async fn aliasmode_close_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以关闭 AliasMode 环境".to_string());
+  }
+  mgr.aliasmode_close_account(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
+async fn aliasmode_update_settings(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+  api_base: String,
+  close_on_switch: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改 AliasMode 设置".to_string());
+  }
+  mgr
+    .aliasmode_update_settings(&app, enabled, &api_base, close_on_switch)
+    .await
 }
 
 #[tauri::command]
@@ -3098,6 +3185,12 @@ pub fn run() {
       set_account_lightweight_chat,
       prewarm_account,
       batch_set_lightweight_chat,
+      aliasmode_status,
+      aliasmode_list_profiles,
+      aliasmode_set_account_binding,
+      aliasmode_open_account,
+      aliasmode_close_account,
+      aliasmode_update_settings,
       send_direct_message,
       resolve_direct_approval,
       clear_direct_chat,
