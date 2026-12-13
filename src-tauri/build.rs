@@ -150,6 +150,8 @@ const APP_COMMANDS: &[&str] = &[
   "test_mcp_server",
   "pick_local_attachment_files",
   "aliasmode_status",
+  "aliasmode_ensure_running",
+  "aliasmode_download_install",
   "aliasmode_list_profiles",
   "aliasmode_set_account_binding",
   "aliasmode_open_account",

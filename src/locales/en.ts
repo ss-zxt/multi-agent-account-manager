@@ -1447,4 +1447,13 @@ export const english = {
   "Concat 已接入，可在下方列表测试连接或停用": "Concat is already connected; test or disable it in the list below",
   "未检测到 Concat，请先安装免费开源的 Concat，安装后回来再点一次接入": "Concat not found. Install the free open-source Concat first, then come back and click connect again",
   "Concat 已接入，内置大脑可以直接剪辑视频了": "Concat connected — the built-in brain can now edit video",
+  "AliasMode 已连接（本地模式无需登录账号）。在 AliasMode 里新建环境后，账号设置里刷新环境列表即可绑定。": "AliasMode connected (local mode needs no account). Create profiles in AliasMode, then refresh the profile list in account settings to bind one.",
+  "已检测到 AliasMode，但还没运行。点下面按钮启动，或切到 AliasMode 账号时会自动拉起。": "AliasMode is installed but not running. Click below to launch it, or it will auto-launch when you switch to an AliasMode account.",
+  "启动 AliasMode": "Launch AliasMode",
+  "启动中...": "Launching...",
+  "本机未安装 AliasMode。它是免费开源的指纹浏览器，叠号只调用不打包；一键下载官方安装包并打开安装向导，装完回来点「重新检测」。": "AliasMode is not installed. It is a free open-source fingerprint browser; Diehao only calls it and does not bundle it. Download the official installer in one click, finish the wizard, then click Recheck.",
+  "一键下载安装 AliasMode": "Download & install AliasMode",
+  "下载中... 安装包较大，可能要几分钟，请耐心等待": "Downloading... the installer is large and may take a few minutes",
+  "正在检测本机 AliasMode...": "Detecting AliasMode on this computer...",
+  "已下载 AliasMode {0} 并打开安装向导，请按向导完成安装。装完这里会自动检测连接。": "Downloaded AliasMode {0} and opened the installer. Finish the wizard; this page will auto-detect the connection.",
 } as const;

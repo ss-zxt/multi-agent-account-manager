@@ -21,6 +21,7 @@ import "./styles.css";
 import type {
   AccountKey,
   AccountRecord,
+  AliasmodeInstallResult,
   AliasmodeProfile,
   AliasmodeStatus,
   AiReplyNotificationPayload,
@@ -389,6 +390,8 @@ type ModalMode =
       aliasmodeCloseOnSwitch: boolean;
       aliasmodeStatus?: AliasmodeStatus | null;
       aliasmodeChecking?: boolean;
+      aliasmodeDownloading?: boolean;
+      aliasmodeInstallMessage?: string;
       error?: string;
       saving?: boolean;
     }
@@ -6624,7 +6627,17 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("切走账号时关闭其 AliasMode 环境（关 = 保活，回来秒开）")}</span>
           <input id="modal-aliasmode-close-on-switch-checkbox" class="setting-checkbox" type="checkbox" ${modal.aliasmodeCloseOnSwitch ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
-        ${modal.aliasmodeStatus && !modal.aliasmodeStatus.connected ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(modal.aliasmodeStatus.message))}</div>` : `<div class="modal-hint">${tHtml("使用前请先打开 AliasMode（本地模式无需登录账号）；在 AliasMode 里新建环境后，账号设置里刷新环境列表即可绑定。")}</div>`}
+        ${modal.aliasmodeStatus?.connected
+          ? `<div class="modal-hint">${tHtml("AliasMode 已连接（本地模式无需登录账号）。在 AliasMode 里新建环境后，账号设置里刷新环境列表即可绑定。")}</div>`
+          : modal.aliasmodeStatus?.installed
+            ? `<div class="modal-hint">${tHtml("已检测到 AliasMode，但还没运行。点下面按钮启动，或切到 AliasMode 账号时会自动拉起。")}</div>
+               <div class="mcp-btn-row"><button id="modal-aliasmode-launch-btn" class="btn mini-test-btn" type="button" ${saving || modal.aliasmodeChecking ? "disabled" : ""}>${modal.aliasmodeChecking ? t("启动中...") : t("启动 AliasMode")}</button></div>`
+            : modal.aliasmodeStatus
+              ? `<div class="modal-hint">${tHtml("本机未安装 AliasMode。它是免费开源的指纹浏览器，叠号只调用不打包；一键下载官方安装包并打开安装向导，装完回来点「重新检测」。")}</div>
+                 <div class="mcp-btn-row"><button id="modal-aliasmode-install-btn" class="btn mini-test-btn" type="button" ${saving || modal.aliasmodeDownloading ? "disabled" : ""}>${modal.aliasmodeDownloading ? t("下载中... 安装包较大，可能要几分钟，请耐心等待") : t("一键下载安装 AliasMode")}</button></div>`
+              : `<div class="modal-hint">${tHtml("正在检测本机 AliasMode...")}</div>`}
+        ${modal.aliasmodeInstallMessage ? `<div class="modal-hint">${escapeHtml(modal.aliasmodeInstallMessage)}</div>` : ""}
+        ${modal.aliasmodeStatus && !modal.aliasmodeStatus.connected && modal.aliasmodeStatus.installed ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(modal.aliasmodeStatus.message))}</div>` : ""}
       </div>
       <div class="setting-field bridge-settings-card">
         <div class="setting-field-head">
@@ -15063,6 +15076,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       aliasmodeCloseOnSwitch: Boolean(state.settings.aliasmodeCloseOnSwitch),
       aliasmodeStatus: null,
       aliasmodeChecking: false,
+      aliasmodeDownloading: false,
+      aliasmodeInstallMessage: undefined,
     };
     await setModal(openingModal);
     if (!isMobilePlatform(state.platform)) {
@@ -15084,7 +15099,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         .catch(() => {});
       startImStatusPolling(openingModal);
       openingModal.aliasmodeChecking = true;
-      invoke<AliasmodeStatus>("aliasmode_status")
+      // 已启用 AliasMode 时打开设置页自动拉起（未启用只检测，不打扰）。
+      invoke<AliasmodeStatus>(openingModal.aliasmodeEnabled ? "aliasmode_ensure_running" : "aliasmode_status")
         .then((st) => {
           if (modal === openingModal && modal.kind === "settings") {
             modal.aliasmodeStatus = st;
@@ -18399,14 +18415,65 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     currentModal.aliasmodeChecking = true;
     render();
     try {
-      const st = await invoke<AliasmodeStatus>("aliasmode_status");
+      const st = await invoke<AliasmodeStatus>("aliasmode_ensure_running");
       if (modal === currentModal) currentModal.aliasmodeStatus = st;
     } catch (err) {
       if (modal === currentModal) {
-        currentModal.aliasmodeStatus = { connected: false, profileCount: 0, message: String(err) };
+        currentModal.aliasmodeStatus = { connected: false, profileCount: 0, message: String(err), installed: false, installPath: null };
       }
     } finally {
       currentModal.aliasmodeChecking = false;
+      if (modal === currentModal) render();
+    }
+  });
+  document.querySelector("#modal-aliasmode-launch-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.saving || modal.aliasmodeChecking) return;
+    const currentModal = modal;
+    currentModal.aliasmodeChecking = true;
+    render();
+    try {
+      const st = await invoke<AliasmodeStatus>("aliasmode_ensure_running");
+      if (modal === currentModal) currentModal.aliasmodeStatus = st;
+    } catch (err) {
+      if (modal === currentModal) currentModal.aliasmodeInstallMessage = String(err);
+    } finally {
+      currentModal.aliasmodeChecking = false;
+      if (modal === currentModal) render();
+    }
+  });
+  document.querySelector("#modal-aliasmode-install-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.saving || modal.aliasmodeDownloading) return;
+    const currentModal = modal;
+    currentModal.aliasmodeDownloading = true;
+    currentModal.aliasmodeInstallMessage = undefined;
+    render();
+    try {
+      const result = await invoke<AliasmodeInstallResult>("aliasmode_download_install");
+      if (modal === currentModal) {
+        currentModal.aliasmodeInstallMessage = t(
+          "已下载 AliasMode {0} 并打开安装向导，请按向导完成安装。装完这里会自动检测连接。",
+          result.version,
+        );
+      }
+      // 安装向导是用户手动点的：后台轮询，等装完自动拉起并刷新状态（最多约 5 分钟）。
+      for (let i = 0; i < 60 && modal === currentModal; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+        if (modal !== currentModal) break;
+        try {
+          const st = await invoke<AliasmodeStatus>("aliasmode_ensure_running");
+          if (modal === currentModal) {
+            currentModal.aliasmodeStatus = st;
+            render();
+          }
+          if (st.connected) break;
+        } catch {
+          // 继续等安装完成
+        }
+      }
+    } catch (err) {
+      if (modal === currentModal) currentModal.aliasmodeInstallMessage = String(err);
+    } finally {
+      currentModal.aliasmodeDownloading = false;
       if (modal === currentModal) render();
     }
   });

@@ -16,6 +16,17 @@ pub struct AliasmodeStatus {
   pub connected: bool,
   pub profile_count: usize,
   pub message: String,
+  /// 本机是否装了 AliasMode（探测安装位置），未连接时前端据此区分「启动」/「下载安装」。
+  pub installed: bool,
+  pub install_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AliasmodeInstallResult {
+  pub version: String,
+  pub file_name: String,
+  pub file_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -29,7 +40,9 @@ pub struct AliasmodeProfile {
 }
 
 const NOT_CONNECTED_HINT: &str =
-  "未连接到 AliasMode，请先打开 AliasMode（本地模式无需登录账号），再重试";
+  "未连接到 AliasMode。可在设置里点「启动 AliasMode」自动拉起，或先打开 AliasMode（本地模式无需登录账号）再重试";
+const NOT_INSTALLED_HINT: &str =
+  "本机未安装 AliasMode。可在设置里点「一键下载安装 AliasMode」（免费开源指纹浏览器，叠号只调用不打包）";
 const PROFILE_GONE_HINT: &str = "绑定的 AliasMode 环境不存在（可能已被删除），请在账号设置里重新绑定环境";
 
 /// 校验并规范化 API 基址：只允许 http://127.0.0.1[:port] 或 http://localhost[:port]。
@@ -157,11 +170,16 @@ fn parse_profiles(data: &serde_json::Value) -> Vec<AliasmodeProfile> {
 
 /// 连接状态：先探活，再数环境个数。未连接不报错，返回 connected=false + 提示。
 pub async fn status(api_base: &str) -> AliasmodeStatus {
+  let install_path = detect_install_path();
+  let installed = install_path.is_some();
+  let install_path = install_path.map(|p| p.to_string_lossy().into_owned());
   if let Err(err) = normalize_api_base(api_base) {
     return AliasmodeStatus {
       connected: false,
       profile_count: 0,
       message: err,
+      installed,
+      install_path,
     };
   }
   match call(api_base, "/api/v1/status", &[]).await {
@@ -174,12 +192,16 @@ pub async fn status(api_base: &str) -> AliasmodeStatus {
         connected: true,
         profile_count: count,
         message: format!("已连接 · {count} 个环境"),
+        installed,
+        install_path,
       }
     }
     Err(err) => AliasmodeStatus {
       connected: false,
       profile_count: 0,
-      message: err,
+      message: if installed { err } else { NOT_INSTALLED_HINT.to_string() },
+      installed,
+      install_path,
     },
   }
 }
@@ -227,4 +249,484 @@ pub async fn is_active(api_base: &str, user_id: &str) -> Result<bool, String> {
       .and_then(|v| v.as_str())
       .is_some_and(|s| s.eq_ignore_ascii_case("Active")),
   )
+}
+
+// ---- 本机安装探测 / 自动拉起 / 一键下载安装 ----
+//
+// AliasMode 是独立的指纹浏览器应用（带自己的引擎，几百 MB），叠号只调用不打包：
+// 探测到已安装就自动拉起，没装则一键下载官方安装包并打开安装向导。
+
+/// 探测本机 AliasMode 可执行文件位置。未装返回 None。
+#[cfg(desktop)]
+pub fn detect_install_path() -> Option<std::path::PathBuf> {
+  for candidate in install_candidate_paths() {
+    if candidate.is_file() {
+      return Some(candidate);
+    }
+  }
+  #[cfg(windows)]
+  if let Some(found) = detect_from_windows_registry() {
+    return Some(found);
+  }
+  find_in_path(install_exe_name())
+}
+
+#[cfg(not(desktop))]
+pub fn detect_install_path() -> Option<std::path::PathBuf> {
+  None
+}
+
+#[cfg(desktop)]
+fn install_exe_name() -> &'static str {
+  if cfg!(windows) {
+    "AliasMode.exe"
+  } else {
+    "aliasmode"
+  }
+}
+
+#[cfg(desktop)]
+fn install_candidate_paths() -> Vec<std::path::PathBuf> {
+  let mut out: Vec<std::path::PathBuf> = Vec::new();
+  #[cfg(windows)]
+  {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+      // Tauri NSIS 当前用户安装的两个常见落点。
+      out.push(
+        std::path::Path::new(&local_app_data)
+          .join("AliasMode")
+          .join("AliasMode.exe"),
+      );
+      out.push(
+        std::path::Path::new(&local_app_data)
+          .join("Programs")
+          .join("AliasMode")
+          .join("AliasMode.exe"),
+      );
+    }
+    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+      if let Ok(dir) = std::env::var(key) {
+        out.push(
+          std::path::Path::new(&dir)
+            .join("AliasMode")
+            .join("AliasMode.exe"),
+        );
+      }
+    }
+  }
+  #[cfg(target_os = "macos")]
+  {
+    out.push(std::path::PathBuf::from(
+      "/Applications/AliasMode.app/Contents/MacOS/AliasMode",
+    ));
+    if let Ok(home) = std::env::var("HOME") {
+      out.push(
+        std::path::Path::new(&home)
+          .join("Applications")
+          .join("AliasMode.app")
+          .join("Contents")
+          .join("MacOS")
+          .join("AliasMode"),
+      );
+    }
+  }
+  #[cfg(all(unix, not(target_os = "macos")))]
+  {
+    out.push(std::path::PathBuf::from("/usr/bin/aliasmode"));
+    out.push(std::path::PathBuf::from("/usr/local/bin/aliasmode"));
+    if let Ok(home) = std::env::var("HOME") {
+      out.push(
+        std::path::Path::new(&home)
+          .join(".local")
+          .join("bin")
+          .join("aliasmode"),
+      );
+    }
+  }
+  out
+}
+
+#[cfg(desktop)]
+fn find_in_path(exe: &str) -> Option<std::path::PathBuf> {
+  let path_var = std::env::var_os("PATH")?;
+  for dir in std::env::split_paths(&path_var) {
+    if dir.as_os_str().is_empty() {
+      continue;
+    }
+    let candidate = dir.join(exe);
+    if candidate.is_file() {
+      return Some(candidate);
+    }
+  }
+  None
+}
+
+/// Windows：读注册表卸载项找 AliasMode 的安装位置（覆盖自定义安装目录）。
+/// 用系统自带 reg.exe 查询解析，不引入新依赖。
+#[cfg(all(desktop, windows))]
+fn detect_from_windows_registry() -> Option<std::path::PathBuf> {
+  use std::os::windows::process::CommandExt;
+  for hive in [
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+    r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+    r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+  ] {
+    let output = std::process::Command::new("reg")
+      .args(["query", hive, "/s"])
+      .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+      .output()
+      .ok()?;
+    if !output.status.success() {
+      continue;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    if let Some(found) = parse_uninstall_registry(&text) {
+      return Some(found);
+    }
+  }
+  None
+}
+
+/// 解析 `reg query ...\Uninstall /s` 输出：找 DisplayName 含 AliasMode 的条目，
+/// 优先 InstallLocation\AliasMode.exe，其次 DisplayIcon 指向的 exe。
+#[cfg(any(all(desktop, windows), test))]
+fn parse_uninstall_registry(text: &str) -> Option<std::path::PathBuf> {
+  let mut display_name = String::new();
+  let mut install_location = String::new();
+  let mut display_icon = String::new();
+  let mut check_block = |name: &str, location: &str, icon: &str| -> Option<std::path::PathBuf> {
+    if !name.to_ascii_lowercase().contains("aliasmode") {
+      return None;
+    }
+    if !location.trim().is_empty() {
+      let candidate = std::path::Path::new(location.trim()).join("AliasMode.exe");
+      if candidate.is_file() {
+        return Some(candidate);
+      }
+    }
+    let icon_path = icon
+      .trim()
+      .trim_matches('"')
+      .rsplit_once(',')
+      .map(|(path, _index)| path.trim().trim_matches('"').to_string())
+      .unwrap_or_else(|| icon.trim().trim_matches('"').to_string());
+    if !icon_path.is_empty() {
+      let candidate = std::path::PathBuf::from(icon_path);
+      if candidate.is_file() {
+        return Some(candidate);
+      }
+    }
+    None
+  };
+  for line in text.lines() {
+    let trimmed = line.trim();
+    if trimmed.starts_with("HKEY_") {
+      if let Some(found) = check_block(&display_name, &install_location, &display_icon) {
+        return Some(found);
+      }
+      display_name.clear();
+      install_location.clear();
+      display_icon.clear();
+      continue;
+    }
+    // 形如：    DisplayName    REG_SZ    AliasMode
+    let mut parts = trimmed.splitn(3, "REG_SZ");
+    let key = parts.next().unwrap_or("").trim();
+    let value = parts.next().map(|v| v.trim()).unwrap_or("");
+    match key {
+      "DisplayName" => display_name = value.to_string(),
+      "InstallLocation" => install_location = value.to_string(),
+      "DisplayIcon" => display_icon = value.to_string(),
+      _ => {}
+    }
+  }
+  check_block(&display_name, &install_location, &display_icon)
+}
+
+#[cfg(desktop)]
+fn spawn_detached(path: &std::path::Path) -> Result<(), String> {
+  let mut cmd = std::process::Command::new(path);
+  cmd
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+  #[cfg(windows)]
+  {
+    use std::os::windows::process::CommandExt;
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP：与叠号进程解耦。
+    cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+  }
+  cmd
+    .spawn()
+    .map(|_| ())
+    .map_err(|err| format!("启动 AliasMode 失败：{err}"))
+}
+
+#[cfg(not(desktop))]
+fn spawn_detached(_path: &std::path::Path) -> Result<(), String> {
+  Err("AliasMode 环境后端仅支持桌面端".to_string())
+}
+
+/// 确保 AliasMode 在运行：API 通则直接返回状态；不通但已安装则自动拉起并轮询等就绪
+/// （最多约 20 秒）；未安装返回 installed=false 的状态，不报错。
+pub async fn ensure_running(api_base: &str) -> AliasmodeStatus {
+  let current = status(api_base).await;
+  if current.connected || !current.installed {
+    return current;
+  }
+  let Some(path) = detect_install_path() else {
+    return current;
+  };
+  if let Err(err) = spawn_detached(&path) {
+    return AliasmodeStatus {
+      message: err,
+      ..current
+    };
+  }
+  // AliasMode 冷启动（含引擎初始化）可能要几秒，轮询 API 等就绪。
+  for _ in 0..40 {
+    #[cfg(desktop)]
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let next = status(api_base).await;
+    if next.connected {
+      return next;
+    }
+  }
+  let mut last = status(api_base).await;
+  if !last.connected {
+    last.message =
+      "已启动 AliasMode，但接口还没就绪。等几秒再点「重新检测」，或确认 AliasMode 窗口已打开".to_string();
+  }
+  last
+}
+
+/// 按系统/架构从 release 资产名里挑安装包。纯函数，便于测试。
+fn pick_installer_asset<'a>(names: &[&'a str], os: &str, arch: &str) -> Option<&'a str> {
+  let lower = |name: &str| name.to_ascii_lowercase();
+  match os {
+    "windows" => names.iter().copied().find(|name| {
+      let n = lower(name);
+      n.ends_with("_x64-setup.exe") && !n.contains("offline")
+    }),
+    "macos" => {
+      let suffix = if arch == "aarch64" {
+        "_aarch64.dmg"
+      } else {
+        "_x64.dmg"
+      };
+      names
+        .iter()
+        .copied()
+        .find(|name| lower(name).ends_with(suffix))
+    }
+    "linux" => names
+      .iter()
+      .copied()
+      .find(|name| lower(name).ends_with("-linux.tar.gz")),
+    _ => None,
+  }
+}
+
+/// 一键下载安装：查 GitHub 最新 release（AliasMode 全是 prerelease，
+/// releases/latest 会 404，故取 releases 列表第一条），流式下载安装包到
+/// dest_dir，校验大小后打开安装向导（不加静默参数，用户自己点下一步）。
+#[cfg(desktop)]
+pub async fn download_and_install(
+  dest_dir: &std::path::Path,
+) -> Result<AliasmodeInstallResult, String> {
+  use std::io::Write;
+  let client = crate::platform::new_reqwest_client_builder()
+    .user_agent("diehao-aliasmode")
+    .timeout(Duration::from_secs(30))
+    .build()
+    .map_err(|_| "无法创建下载连接".to_string())?;
+  let releases: serde_json::Value = client
+    .get("https://api.github.com/repos/aliasmode/aliasmode/releases?per_page=1")
+    .header("Accept", "application/vnd.github+json")
+    .send()
+    .await
+    .map_err(|err| format!("查询 AliasMode 最新版本失败（网络问题？）：{err}"))?
+    .error_for_status()
+    .map_err(|err| format!("查询 AliasMode 最新版本失败：{err}"))?
+    .json()
+    .await
+    .map_err(|_| "AliasMode 版本信息无法识别".to_string())?;
+  let release = releases
+    .as_array()
+    .and_then(|list| list.first())
+    .ok_or_else(|| "没有找到 AliasMode 发布版本".to_string())?;
+  let version = release
+    .get("tag_name")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_string();
+  let assets = release
+    .get("assets")
+    .and_then(|v| v.as_array())
+    .cloned()
+    .unwrap_or_default();
+  let names: Vec<&str> = assets
+    .iter()
+    .filter_map(|a| a.get("name").and_then(|v| v.as_str()))
+    .collect();
+  let picked = pick_installer_asset(&names, std::env::consts::OS, std::env::consts::ARCH)
+    .ok_or_else(|| {
+      format!(
+        "最新版 AliasMode（{version}）没有适合本机系统（{} / {}）的安装包",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+      )
+    })?;
+  let asset = assets
+    .iter()
+    .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(picked))
+    .ok_or_else(|| "AliasMode 安装包信息不完整".to_string())?;
+  let download_url = asset
+    .get("browser_download_url")
+    .and_then(|v| v.as_str())
+    .ok_or_else(|| "AliasMode 安装包缺少下载地址".to_string())?
+    .to_string();
+  let file_name = picked.to_string();
+
+  std::fs::create_dir_all(dest_dir)
+    .map_err(|err| format!("创建下载目录失败：{err}"))?;
+  let dest_path = dest_dir.join(&file_name);
+  let part_path = dest_dir.join(format!("{file_name}.part"));
+  let _ = std::fs::remove_file(&part_path);
+
+  // 安装包几百 MB：流式写文件，单独放宽超时。
+  let dl_client = crate::platform::new_reqwest_client_builder()
+    .user_agent("diehao-aliasmode")
+    .timeout(Duration::from_secs(1800))
+    .build()
+    .map_err(|_| "无法创建下载连接".to_string())?;
+  let mut resp = dl_client
+    .get(&download_url)
+    .send()
+    .await
+    .map_err(|err| format!("下载 AliasMode 安装包失败（网络问题？）：{err}"))?
+    .error_for_status()
+    .map_err(|err| format!("下载 AliasMode 安装包失败：{err}"))?;
+  let mut file = std::fs::File::create(&part_path)
+    .map_err(|err| format!("创建下载文件失败：{err}"))?;
+  let mut downloaded: u64 = 0;
+  loop {
+    match resp.chunk().await {
+      Ok(Some(chunk)) => {
+        file
+          .write_all(&chunk)
+          .map_err(|err| format!("写入下载文件失败：{err}"))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+      }
+      Ok(None) => break,
+      Err(err) => {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("下载 AliasMode 安装包中断：{err}"));
+      }
+    }
+  }
+  file
+    .flush()
+    .map_err(|err| format!("写入下载文件失败：{err}"))?;
+  drop(file);
+  if downloaded <= 1024 * 1024 {
+    let _ = std::fs::remove_file(&part_path);
+    return Err("下载的 AliasMode 安装包异常（文件太小），请重试".to_string());
+  }
+  if dest_path.exists() {
+    let _ = std::fs::remove_file(&dest_path);
+  }
+  std::fs::rename(&part_path, &dest_path)
+    .map_err(|err| format!("保存 AliasMode 安装包失败：{err}"))?;
+
+  open_installer(&dest_path)?;
+  Ok(AliasmodeInstallResult {
+    version,
+    file_name,
+    file_path: dest_path.to_string_lossy().into_owned(),
+  })
+}
+
+#[cfg(not(desktop))]
+pub async fn download_and_install(
+  _dest_dir: &std::path::Path,
+) -> Result<AliasmodeInstallResult, String> {
+  Err("AliasMode 环境后端仅支持桌面端".to_string())
+}
+
+/// 打开安装包：Windows 直接运行 NSIS 向导，macOS 打开 dmg，Linux 用 xdg-open。
+#[cfg(desktop)]
+fn open_installer(path: &std::path::Path) -> Result<(), String> {
+  #[cfg(windows)]
+  {
+    spawn_detached(path)
+      .map_err(|err| format!("安装包已下载，但打开安装向导失败：{err}"))
+  }
+  #[cfg(target_os = "macos")]
+  {
+    std::process::Command::new("open")
+      .arg(path)
+      .stdin(std::process::Stdio::null())
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .spawn()
+      .map(|_| ())
+      .map_err(|err| format!("安装包已下载，但打开 dmg 失败：{err}"))
+  }
+  #[cfg(all(unix, not(target_os = "macos")))]
+  {
+    std::process::Command::new("xdg-open")
+      .arg(path)
+      .stdin(std::process::Stdio::null())
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .spawn()
+      .map(|_| ())
+      .map_err(|err| format!("安装包已下载，但打开失败：{err}"))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn picks_installer_asset_per_os() {
+    let names = [
+      "AliasMode_0.1.0-beta.79_aarch64.dmg",
+      "AliasMode_0.1.0-beta.79_x64-offline-setup.exe",
+      "AliasMode_0.1.0-beta.79_x64-setup.exe",
+      "AliasMode_0.1.0-beta.79_x64-setup.exe.sig",
+      "AliasMode_0.1.0-beta.79_x64.dmg",
+      "AliasMode_0.1.0-beta.79_x86_64-linux.tar.gz",
+    ];
+    assert_eq!(
+      pick_installer_asset(&names, "windows", "x86_64"),
+      Some("AliasMode_0.1.0-beta.79_x64-setup.exe")
+    );
+    assert_eq!(
+      pick_installer_asset(&names, "macos", "aarch64"),
+      Some("AliasMode_0.1.0-beta.79_aarch64.dmg")
+    );
+    assert_eq!(
+      pick_installer_asset(&names, "macos", "x86_64"),
+      Some("AliasMode_0.1.0-beta.79_x64.dmg")
+    );
+    assert_eq!(pick_installer_asset(&names, "android", "aarch64"), None);
+  }
+
+  #[test]
+  fn registry_parse_ignores_other_apps() {
+    let text = "\
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Other
+    DisplayName    REG_SZ    Some Other App
+    InstallLocation    REG_SZ    C:\\Nowhere
+
+HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AliasMode
+    DisplayName    REG_SZ    AliasMode
+    InstallLocation    REG_SZ    C:\\Nowhere\\AliasMode
+";
+    // 路径不存在时不误报。
+    assert_eq!(parse_uninstall_registry(text), None);
+  }
 }

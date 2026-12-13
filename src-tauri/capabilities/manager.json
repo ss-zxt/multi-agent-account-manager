@@ -158,6 +158,8 @@
     "allow-test-mcp-server",
     "allow-pick-local-attachment-files",
     "allow-aliasmode-status",
+    "allow-aliasmode-ensure-running",
+    "allow-aliasmode-download-install",
     "allow-aliasmode-list-profiles",
     "allow-aliasmode-set-account-binding",
     "allow-aliasmode-open-account",

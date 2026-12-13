@@ -305,6 +305,14 @@ export interface AliasmodeStatus {
   connected: boolean;
   profileCount: number;
   message: string;
+  installed: boolean;
+  installPath: string | null;
+}
+
+export interface AliasmodeInstallResult {
+  version: string;
+  fileName: string;
+  filePath: string;
 }
 
 export interface AliasmodeProfile {

@@ -525,6 +525,28 @@ async fn aliasmode_status(
 }
 
 #[tauri::command]
+async fn aliasmode_ensure_running(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<aliasmode::AliasmodeStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以启动 AliasMode".to_string());
+  }
+  Ok(mgr.aliasmode_ensure_running().await)
+}
+
+#[tauri::command]
+async fn aliasmode_download_install(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<aliasmode::AliasmodeInstallResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以下载安装 AliasMode".to_string());
+  }
+  mgr.aliasmode_download_install().await
+}
+
+#[tauri::command]
 async fn aliasmode_list_profiles(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -3223,6 +3245,8 @@ pub fn run() {
       prewarm_account,
       batch_set_lightweight_chat,
       aliasmode_status,
+      aliasmode_ensure_running,
+      aliasmode_download_install,
       aliasmode_list_profiles,
       aliasmode_set_account_binding,
       aliasmode_open_account,

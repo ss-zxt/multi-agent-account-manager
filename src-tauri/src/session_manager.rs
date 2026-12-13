@@ -13756,7 +13756,35 @@ impl SessionManager {
     &self,
   ) -> Result<Vec<crate::aliasmode::AliasmodeProfile>, String> {
     let api_base = self.aliasmode_api_base().await;
-    crate::aliasmode::list_profiles(&api_base).await
+    match crate::aliasmode::list_profiles(&api_base).await {
+      Ok(list) => Ok(list),
+      Err(err) => {
+        // AliasMode 没开时自动拉起再重试一次，用户不用先手动打开。
+        let ensured = crate::aliasmode::ensure_running(&api_base).await;
+        if ensured.connected {
+          crate::aliasmode::list_profiles(&api_base).await
+        } else {
+          Err(err)
+        }
+      }
+    }
+  }
+
+  /// 自动拉起 AliasMode（已装未运行时启动并等接口就绪）。
+  pub async fn aliasmode_ensure_running(&self) -> crate::aliasmode::AliasmodeStatus {
+    let api_base = self.aliasmode_api_base().await;
+    crate::aliasmode::ensure_running(&api_base).await
+  }
+
+  /// 一键下载安装 AliasMode：下载官方安装包到 app data 并打开安装向导。
+  pub async fn aliasmode_download_install(
+    &self,
+  ) -> Result<crate::aliasmode::AliasmodeInstallResult, String> {
+    let dest_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.join("aliasmode-installer")
+    };
+    crate::aliasmode::download_and_install(&dest_dir).await
   }
 
   /// 绑定 / 解绑账号的 AliasMode 环境。enabled=true 时必须带 profile_id，
@@ -13869,8 +13897,15 @@ impl SessionManager {
           .unwrap_or_else(|| "环境".to_string()),
       )
     };
-    // HTTP 请求在锁外执行。
-    crate::aliasmode::start_profile(&api_base, &profile_id).await?;
+    // HTTP 请求在锁外执行。AliasMode 没开时自动拉起再重试一次。
+    if let Err(err) = crate::aliasmode::start_profile(&api_base, &profile_id).await {
+      let ensured = crate::aliasmode::ensure_running(&api_base).await;
+      if ensured.connected {
+        crate::aliasmode::start_profile(&api_base, &profile_id).await?;
+      } else {
+        return Err(err);
+      }
+    }
     let snap = {
       let mut locked = self.inner.lock().await;
       locked.notice = Some(format!("已打开 AliasMode 环境「{env_name}」"));
@@ -13982,7 +14017,19 @@ impl SessionManager {
         let _ = crate::aliasmode::stop_profile(&api_base, &id).await;
       }
       if let Some(id) = target_profile_id {
-        if let Err(err) = crate::aliasmode::start_profile(&api_base, &id).await {
+        let start_result = match crate::aliasmode::start_profile(&api_base, &id).await {
+          Ok(()) => Ok(()),
+          Err(err) => {
+            // AliasMode 没开时自动拉起再重试一次。
+            let ensured = crate::aliasmode::ensure_running(&api_base).await;
+            if ensured.connected {
+              crate::aliasmode::start_profile(&api_base, &id).await
+            } else {
+              Err(err)
+            }
+          }
+        };
+        if let Err(err) = start_result {
           let snap = {
             let mut locked = mgr.inner.lock().await;
             locked.notice = Some(format!("AliasMode 环境启动失败：{err}"));
