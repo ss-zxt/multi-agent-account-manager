@@ -149,6 +149,15 @@ const APP_COMMANDS: &[&str] = &[
   "delete_mcp_server",
   "test_mcp_server",
   "pick_local_attachment_files",
+  "aliasmode_status",
+  "aliasmode_list_profiles",
+  "aliasmode_set_account_binding",
+  "aliasmode_open_account",
+  "aliasmode_close_account",
+  "aliasmode_update_settings",
+  "concat_status",
+  "concat_open",
+  "concat_connect",
 ];
 
 fn main() {

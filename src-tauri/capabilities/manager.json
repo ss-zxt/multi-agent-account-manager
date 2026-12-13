@@ -156,6 +156,15 @@
     "allow-upsert-mcp-server",
     "allow-delete-mcp-server",
     "allow-test-mcp-server",
-    "allow-pick-local-attachment-files"
+    "allow-pick-local-attachment-files",
+    "allow-aliasmode-status",
+    "allow-aliasmode-list-profiles",
+    "allow-aliasmode-set-account-binding",
+    "allow-aliasmode-open-account",
+    "allow-aliasmode-close-account",
+    "allow-aliasmode-update-settings",
+    "allow-concat-status",
+    "allow-concat-open",
+    "allow-concat-connect"
   ]
 }
