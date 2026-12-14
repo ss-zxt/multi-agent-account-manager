@@ -4345,6 +4345,46 @@ function renderDesktopStageArea(
     state.conflicts.length === 0;
   const winControls = renderWindowsCaptionControls(state.platform);
 
+  // AliasMode 内嵌账号：与网页账号共用账号标题行，内嵌按钮放标题行右侧空位，
+  // 与窗口控制按钮同行内联（旧顶部条会被最小化/最大化/关闭绝对定位挡住）。
+  const isAliasmodeEmbedStage =
+    !isGroupsView &&
+    Boolean(activeAcc) &&
+    isAliasmodeAccount(activeAcc) &&
+    aliasmodeEmbedEnabled(state) &&
+    !effectiveSwitchingKey(state) &&
+    state.conflicts.length === 0;
+  if (isAliasmodeEmbedStage && activeAcc) {
+    const prov = state.providers.find((p) => p.id === activeAcc.providerId) ?? provider;
+    const presence = resolveAccountPresence(state, activeAcc);
+    const quotaState = resolveQuotaState(activeAcc);
+    const { envName, statusText, embedText } = aliasmodeStageStatus(activeAcc);
+    return `
+      <main class="wx-stage">
+        <header class="wx-stage-header" data-wx-drag="1">
+          <div class="wx-stage-title-wrap" data-wx-drag="1">
+            ${renderDesktopPaneToggleGroup()}
+            <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
+            <span class="wx-stage-title">${escapeHtml(localizeAccountAlias(activeAcc.alias))}</span>
+            <span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>
+            <span class="wx-stage-route-pill">${escapeHtml(envName)}</span>
+            <span class="wx-stage-route-pill">${escapeHtml(statusText)} · ${escapeHtml(embedText)}</span>
+            ${activeAcc.quotaText ? `<span class="wx-stage-quota-pill ${quotaState.status}">${escapeHtml(tBackend(activeAcc.quotaText))}</span>` : ""}
+          </div>
+          <div class="wx-stage-actions">
+            ${renderAliasmodeEmbedActions(activeAcc)}
+            <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? t("收起详情面板") : t("展开详情面板")}">${ICON_MORE_DOTS}</button>
+            ${winControls}
+          </div>
+        </header>
+        <div class="wx-stage-split">
+          ${renderAliasmodeStageCard(state, activeAcc)}
+          ${drawerOpen ? renderDesktopDetailDrawer(state, provider, false) : ""}
+        </div>
+      </main>
+    `;
+  }
+
   if (isWebViewStage && activeAcc) {
     const prov = state.providers.find((p) => p.id === activeAcc.providerId) ?? provider;
     const quotaState = resolveQuotaState(activeAcc);
@@ -9791,7 +9831,7 @@ function aliasmodeGlobalEnabled(state?: ManagerSnapshot | null): boolean {
   return Boolean((state ?? snapshot)?.settings.aliasmodeEnabled);
 }
 
-/// 内嵌显示是否生效：仅 Windows 且设置开启（默认开）。失败时顶部条显示回退原因。
+/// 内嵌显示是否生效：仅 Windows 且设置开启（默认开）。失败时占位区显示回退原因。
 function aliasmodeEmbedEnabled(state?: ManagerSnapshot | null): boolean {
   const st = state ?? snapshot;
   return Boolean(
@@ -9810,7 +9850,7 @@ async function refreshAliasmodeEmbedState(acc: AccountRecord): Promise<void> {
   }
 }
 
-/// 切到环境账号后后端在后台启动+收编，前端轮询几次内嵌状态刷新顶部条。
+/// 切到环境账号后后端在后台启动+收编，前端轮询几次内嵌状态刷新标题行状态。
 function scheduleAliasmodeEmbedPoll(acc: AccountRecord): void {
   if (aliasmodeEmbedPollTimer !== null) {
     window.clearTimeout(aliasmodeEmbedPollTimer);
@@ -9825,7 +9865,7 @@ function scheduleAliasmodeEmbedPoll(acc: AccountRecord): void {
     await refreshAliasmodeEmbedState(acc);
     rerenderPreservingScroll();
     tries += 1;
-    if (!aliasmodeEmbedState?.embedded && !aliasmodeEmbedState?.error && tries < 16) {
+    if (!aliasmodeEmbedState?.embedded && !aliasmodeEmbedState?.error && tries < 28) {
       aliasmodeEmbedPollTimer = window.setTimeout(() => void tick(), 700);
     }
   };
@@ -9880,7 +9920,13 @@ async function loadAliasmodeProfilesForModal(
   }
 }
 
-function renderAliasmodeStageCard(state: ManagerSnapshot, acc: AccountRecord): string {
+function aliasmodeStageStatus(acc: AccountRecord): {
+  known: boolean;
+  active: boolean | null;
+  envName: string;
+  statusText: string;
+  embedText: string;
+} {
   const key = `${acc.providerId}:${acc.uuid}:${acc.aliasmodeProfileId ?? ""}`;
   const known = aliasmodeStageKey === key;
   const active = known ? aliasmodeStageActive : null;
@@ -9892,32 +9938,48 @@ function renderAliasmodeStageCard(state: ManagerSnapshot, acc: AccountRecord): s
       : active
         ? t("● 运行中")
         : t("○ 未打开");
+  const embed = aliasmodeEmbedState;
+  const embedText = embed?.embedded
+    ? t("已内嵌显示")
+    : embed?.poppedOut
+      ? t("独立窗口中")
+      : embed?.error
+        ? t("内嵌失败，已回退独立窗口")
+        : t("正在内嵌…");
+  return { known, active, envName, statusText, embedText };
+}
+
+/// 内嵌按钮（重新嵌入/弹出 + 关闭环境 + 换运行方式），放账号标题行右侧，
+/// 与窗口控制按钮同行内联排列，不会被最小化/最大化/关闭挡住。
+function renderAliasmodeEmbedActions(acc: AccountRecord): string {
+  const embed = aliasmodeEmbedState;
+  return `
+    ${embed?.embedded
+      ? `<button id="aliasmode-popout-btn" class="wx-hdr-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("弹出窗口")}</button>`
+      : `<button id="aliasmode-embed-btn" class="wx-hdr-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("重新嵌入")}</button>`}
+    <button id="aliasmode-close-btn" class="wx-hdr-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("关闭环境")}</button>
+    <button class="wx-hdr-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}">${tHtml("换运行方式")}</button>
+  `;
+}
+
+function renderAliasmodeStageCard(state: ManagerSnapshot, acc: AccountRecord): string {
+  const { known, active, envName, statusText } = aliasmodeStageStatus(acc);
   if (aliasmodeEmbedEnabled(state)) {
+    // 按钮与状态已并入账号标题行，这里只留原生窗口覆盖区 + 失败原因/诊断。
     const embed = aliasmodeEmbedState;
-    const embedText = embed?.embedded
-      ? t("已内嵌显示")
-      : embed?.poppedOut
-        ? t("独立窗口中")
-        : embed?.error
-          ? t("内嵌失败，已回退独立窗口")
-          : t("正在内嵌…");
     return `
     <main class="aliasmode-embed-stage">
-      <div class="aliasmode-embed-bar">
-        <span class="aliasmode-embed-title">${escapeHtml(localizeAccountAlias(acc.alias))} · ${escapeHtml(envName)}</span>
-        <span class="aliasmode-embed-status">${escapeHtml(statusText)} · ${escapeHtml(embedText)}</span>
-        <span class="aliasmode-embed-actions">
-          ${embed?.embedded
-            ? `<button id="aliasmode-popout-btn" class="btn mini-test-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("弹出窗口")}</button>`
-            : `<button id="aliasmode-embed-btn" class="btn mini-test-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("重新嵌入")}</button>`}
-          <button id="aliasmode-close-btn" class="btn mini-test-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("关闭环境")}</button>
-          <button class="btn mini-test-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}">${tHtml("换运行方式")}</button>
-        </span>
-      </div>
       <div class="aliasmode-embed-area">
         ${embed?.error && !embed.embedded ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(embed.error))}</div>` : ""}
+        ${embed?.detail && !embed.embedded ? `<div class="aliasmode-embed-detail">${escapeHtml(tBackend(embed.detail))}</div>` : ""}
         ${known && aliasmodeStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(aliasmodeStageError))}</div>` : ""}
-        <div class="modal-hint">${embed?.embedded ? "" : tHtml("环境窗口内嵌后会显示在这里；没出现时点「重新嵌入」，或在独立窗口里继续使用。")}</div>
+        <div class="modal-hint">${embed?.embedded
+          ? ""
+          : embed?.error
+            ? tHtml("点标题行「重新嵌入」重试，或在独立窗口里继续使用。")
+            : embed?.poppedOut
+              ? tHtml("环境在独立窗口中运行，点标题行「重新嵌入」收回叠号。")
+              : tHtml("环境窗口内嵌后会显示在这里；没出现时点标题行「重新嵌入」，或在独立窗口里继续使用。")}</div>
       </div>
     </main>
   `;
@@ -20363,10 +20425,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
-  // AliasMode 状态卡/内嵌顶部条首次出现时查询环境运行状态并轮询内嵌状态。
+  // AliasMode 状态卡/内嵌区首次出现时查询环境运行状态并轮询内嵌状态。
   if (
     (document.querySelector("#aliasmode-open-btn") ||
-      document.querySelector(".aliasmode-embed-bar")) &&
+      document.querySelector(".aliasmode-embed-stage")) &&
     snapshot?.activeAccount
   ) {
     const stageAcc = snapshot.accounts.find(

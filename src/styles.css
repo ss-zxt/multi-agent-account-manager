@@ -1353,47 +1353,16 @@ body,
   margin: 12px 0;
 }
 
-/* AliasMode 内嵌显示：顶部条 46px（与后端 ALIASMODE_EMBED_BAR_HEIGHT 一致），
-   下方区域由原生环境窗口覆盖，DOM 只放回退提示。 */
+/* AliasMode 内嵌显示：按钮与状态并入账号标题行（wx-stage-header），
+   下方区域由原生环境窗口覆盖，DOM 只放失败原因/诊断提示。 */
 .aliasmode-embed-stage {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--wx-stage-bg, var(--stage-bg));
-}
-
-.aliasmode-embed-bar {
-  height: 46px;
-  flex: 0 0 46px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.18));
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.aliasmode-embed-title {
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.aliasmode-embed-status {
-  color: var(--text-sub);
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.aliasmode-embed-actions {
-  margin-left: auto;
-  display: flex;
-  gap: 6px;
-  flex: 0 0 auto;
 }
 
 .aliasmode-embed-area {
@@ -1406,6 +1375,14 @@ body,
   gap: 10px;
   padding: 24px;
   text-align: center;
+}
+
+.aliasmode-embed-detail {
+  max-width: 560px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-sub);
+  word-break: break-word;
 }
 
 .modal-check-row {

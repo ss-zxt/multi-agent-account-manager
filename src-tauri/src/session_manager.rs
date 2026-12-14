@@ -50,9 +50,6 @@ const LEFT_PANE_WIDTH: f64 = 340.0;
 const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 #[cfg(desktop)]
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
-/// AliasMode 内嵌时右侧顶部条高度（逻辑像素，与前端 .aliasmode-embed-bar 一致）。
-#[cfg(desktop)]
-const ALIASMODE_EMBED_BAR_HEIGHT: f64 = 46.0;
 #[cfg(desktop)]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 #[cfg(desktop)]
@@ -8057,7 +8054,7 @@ impl SessionManager {
     }
 
     // AliasMode 内嵌窗口跟随布局：当前账号是环境账号且内嵌开启、非弹窗时，
-    // 把已收编的环境窗口定位到右侧区域（顶部条之下）；否则隐藏保活。
+    // 把已收编的环境窗口定位到右侧区域（账号标题行之下）；否则隐藏保活。
     // resize/move/切账号/弹窗开关都走本函数，天然同步。
     #[cfg(windows)]
     {
@@ -8080,13 +8077,12 @@ impl SessionManager {
       } else {
         None
       };
-      let bar_phys = ((ALIASMODE_EMBED_BAR_HEIGHT * zoom_y * scale).round().max(0.0) as u32)
-        .min(wv_height_phys);
+      // 内嵌按钮已并入账号标题行（高 desktop_top_offset），原生窗口占标题行以下全部区域。
       let rect = crate::aliasmode_embed::EmbedRect {
         x: left_phys as i32,
-        y: (top_phys + bar_phys) as i32,
+        y: top_phys as i32,
         width: right_phys as i32,
-        height: wv_height_phys.saturating_sub(bar_phys) as i32,
+        height: wv_height_phys as i32,
       };
       crate::aliasmode_embed::sync_layout(visible_profile.as_deref(), Some(rect));
     }
@@ -8134,9 +8130,7 @@ impl SessionManager {
         .saturating_sub(left_phys)
         .saturating_sub(drawer_phys);
       let wv_height_phys = phys_size.height.saturating_sub(top_phys);
-      let bar_phys = ((ALIASMODE_EMBED_BAR_HEIGHT * zoom_y * scale).round().max(0.0) as u32)
-        .min(wv_height_phys);
-      if right_phys <= 1 || wv_height_phys <= bar_phys + 1 {
+      if right_phys <= 1 || wv_height_phys <= 1 {
         return None;
       }
       let parent_raw = main_win.hwnd().ok()?.0 as isize;
@@ -8144,9 +8138,9 @@ impl SessionManager {
         parent_raw,
         crate::aliasmode_embed::EmbedRect {
           x: left_phys as i32,
-          y: (top_phys + bar_phys) as i32,
+          y: top_phys as i32,
           width: right_phys as i32,
-          height: wv_height_phys.saturating_sub(bar_phys) as i32,
+          height: wv_height_phys as i32,
         },
       ))
     }
@@ -14233,40 +14227,62 @@ impl SessionManager {
   }
 
   /// 尝试把环境窗口内嵌进叠号右侧（仅 Windows 且设置开启时）。
-  /// 环境窗口可能比 start 返回晚出现，轮询重试约 6 秒；失败记错误供前端回退提示。
+  /// 环境窗口可能比 start 返回晚出现，轮询重试约 15 秒；失败记错误+诊断供前端显示。
   #[cfg_attr(not(desktop), allow(dead_code))]
   async fn aliasmode_try_embed(&self, app: &AppHandle, profile_id: &str) -> Result<(), String> {
     if !crate::aliasmode_embed::supported() {
       return Ok(());
     }
-    let embed_enabled = {
+    let (embed_enabled, profile_name) = {
       let locked = self.inner.lock().await;
-      locked.store.settings.aliasmode_embed_window
+      let name = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.aliasmode_profile_id.as_deref() == Some(profile_id))
+        .and_then(|a| a.aliasmode_profile_name.clone())
+        .filter(|n| !n.trim().is_empty());
+      (locked.store.settings.aliasmode_embed_window, name)
     };
     if !embed_enabled {
       return Ok(());
     }
+    let firefox_msg = "Firefox 环境不支持内嵌显示，已回退独立窗口".to_string();
     if let Some(endpoint) = crate::aliasmode::cached_endpoint(profile_id) {
       if endpoint.is_firefox {
-        let msg = "Firefox 环境不支持内嵌显示，已回退独立窗口".to_string();
-        crate::aliasmode_embed::set_error(profile_id, msg.clone());
-        return Err(msg);
+        crate::aliasmode_embed::set_error(profile_id, firefox_msg.clone());
+        return Err(firefox_msg);
       }
     }
     let mut last_err = "还没找到环境浏览器窗口".to_string();
-    for attempt in 0..14 {
+    let mut start_refreshed = false;
+    // 34 次 × 450ms ≈ 15 秒，超时停轮询并把最后诊断显示给用户。
+    for attempt in 0..34 {
       if attempt > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
       }
-      // 端点未知时探一次 active 刷新缓存（start 返回缺 debug_port 的兜底）。
-      if crate::aliasmode::cached_endpoint(profile_id).is_none() && attempt == 2 {
+      // 端点缓存为空或缺 debug port（叠号重启/环境先于叠号启动/后绑定）：
+      // 先探 active 刷新，仍拿不到再调一次 start（已运行环境 start 返回端点）。
+      let endpoint = crate::aliasmode::cached_endpoint(profile_id);
+      let need_refresh = endpoint.is_none() || endpoint.is_some_and(|e| e.debug_port.is_none() && !e.is_firefox);
+      if need_refresh && matches!(attempt, 0 | 2 | 6 | 14) {
         let api_base = self.aliasmode_api_base().await;
         let _ = crate::aliasmode::is_active(&api_base, profile_id).await;
-        if let Some(endpoint) = crate::aliasmode::cached_endpoint(profile_id) {
-          if endpoint.is_firefox {
-            let msg = "Firefox 环境不支持内嵌显示，已回退独立窗口".to_string();
-            crate::aliasmode_embed::set_error(profile_id, msg.clone());
-            return Err(msg);
+        let endpoint = crate::aliasmode::cached_endpoint(profile_id);
+        if endpoint.is_some_and(|e| e.is_firefox) {
+          crate::aliasmode_embed::set_error(profile_id, firefox_msg.clone());
+          return Err(firefox_msg);
+        }
+        if endpoint.is_none() || endpoint.is_some_and(|e| e.debug_port.is_none()) {
+          if attempt >= 6 && !start_refreshed {
+            start_refreshed = true;
+            let _ = crate::aliasmode::start_profile(&api_base, profile_id).await;
+            if crate::aliasmode::cached_endpoint(profile_id)
+              .is_some_and(|e| e.is_firefox)
+            {
+              crate::aliasmode_embed::set_error(profile_id, firefox_msg.clone());
+              return Err(firefox_msg);
+            }
           }
         }
       }
@@ -14283,7 +14299,13 @@ impl SessionManager {
       };
       let debug_port =
         crate::aliasmode::cached_endpoint(profile_id).and_then(|e| e.debug_port);
-      match crate::aliasmode_embed::embed_window(profile_id, debug_port, parent_raw, rect) {
+      match crate::aliasmode_embed::embed_window(
+        profile_id,
+        profile_name.as_deref(),
+        debug_port,
+        parent_raw,
+        rect,
+      ) {
         Ok(()) => {
           #[cfg(desktop)]
           {
@@ -14292,10 +14314,17 @@ impl SessionManager {
           }
           return Ok(());
         }
-        Err(err) => last_err = err,
+        Err(err) => {
+          // 窗口已找到但收编被拒/校验失败：重试无用，立即停并报原因。
+          let fatal = err.contains("收编被拒绝") || err.contains("父窗口校验未通过");
+          last_err = err;
+          if fatal {
+            break;
+          }
+        }
       }
     }
-    let msg = format!("内嵌显示失败：{last_err}。环境已在独立窗口打开，可点「重新嵌入」重试");
+    let msg = format!("内嵌显示失败：{last_err}。环境已在独立窗口打开，可点标题行「重新嵌入」重试");
     crate::aliasmode_embed::set_error(profile_id, msg.clone());
     Err(msg)
   }
@@ -14318,7 +14347,7 @@ impl SessionManager {
       .ok_or_else(|| "该账号尚未绑定 AliasMode 环境".to_string())
   }
 
-  /// 查询账号绑定环境的内嵌状态（前端顶部条/回退提示用）。
+  /// 查询账号绑定环境的内嵌状态（前端标题行/回退提示用）。
   pub async fn aliasmode_embed_state(
     &self,
     raw_provider: &str,
@@ -14333,7 +14362,7 @@ impl SessionManager {
     Ok(crate::aliasmode_embed::state_for(&profile_id))
   }
 
-  /// 手动重新嵌入（顶部条「重新嵌入」按钮）：确保环境已启动后收编窗口。
+  /// 手动重新嵌入（标题行「重新嵌入」按钮）：确保环境已启动后收编窗口。
   pub async fn aliasmode_embed_account(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -14365,7 +14394,7 @@ impl SessionManager {
     Ok(crate::aliasmode_embed::state_for(&profile_id))
   }
 
-  /// 弹出为独立窗口（顶部条「弹出窗口」按钮），环境继续运行。
+  /// 弹出为独立窗口（标题行「弹出窗口」按钮），环境继续运行。
   pub async fn aliasmode_popout_account(
     &self,
     raw_provider: &str,

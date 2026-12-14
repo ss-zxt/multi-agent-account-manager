@@ -30,6 +30,8 @@ pub struct AliasmodeEmbedState {
   pub popped_out: bool,
   /// 最近一次内嵌失败原因（成功后清空）。
   pub error: Option<String>,
+  /// 最近一次定位/收编的诊断摘要（调试端口/PID/候选数/选中窗口等，不含 CDP 地址与端口值）。
+  pub detail: Option<String>,
 }
 
 pub fn supported() -> bool {
@@ -46,14 +48,15 @@ mod imp {
   use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
   };
+  use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
   use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetParent, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MoveWindow,
-    SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_CONTROLPARENT,
-    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-    WS_VISIBLE,
+    BringWindowToTop, EnumWindows, GetClassNameW, GetParent, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    MoveWindow, SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_RESTORE, SW_SHOW, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
+    WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
   };
 
   #[derive(Clone)]
@@ -72,6 +75,7 @@ mod imp {
   struct EmbedStore {
     windows: HashMap<String, EmbeddedWindow>,
     errors: HashMap<String, String>,
+    diagnostics: HashMap<String, String>,
   }
 
   fn store() -> &'static Mutex<EmbedStore> {
@@ -95,6 +99,7 @@ mod imp {
       embedded: rec.is_some_and(|r| r.embedded && unsafe { IsWindow(Some(hwnd_of(r.hwnd))) }.as_bool()),
       popped_out: rec.is_some_and(|r| r.popped_out),
       error: guard.errors.get(profile_id).cloned(),
+      detail: guard.diagnostics.get(profile_id).cloned(),
     }
   }
 
@@ -103,7 +108,13 @@ mod imp {
   }
 
   pub fn clear_error(profile_id: &str) {
-    lock().errors.remove(profile_id);
+    let mut guard = lock();
+    guard.errors.remove(profile_id);
+    guard.diagnostics.remove(profile_id);
+  }
+
+  fn set_diagnostic(profile_id: &str, message: String) {
+    lock().diagnostics.insert(profile_id.to_string(), message);
   }
 
   /// debug port -> 监听进程 PID（浏览器主进程）。失败返回 None，上层走窗口枚举回退。
@@ -149,12 +160,21 @@ mod imp {
     }
   }
 
+  #[derive(Clone)]
+  struct WindowCandidate {
+    hwnd: isize,
+    pid: u32,
+    class: String,
+    title: String,
+    area: i64,
+    visible: bool,
+  }
+
   struct EnumCtx {
-    target_pid: Option<u32>,
     parent_raw: isize,
     own_pid: u32,
     claimed: Vec<isize>,
-    best: Option<(isize, i64)>, // (hwnd, 面积)
+    candidates: Vec<WindowCandidate>,
   }
 
   unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -163,55 +183,71 @@ mod imp {
     if raw == ctx.parent_raw || ctx.claimed.contains(&raw) {
       return BOOL(1);
     }
-    // 只认 Chromium 顶层窗口类。
-    let mut class_buf = [0u16; 64];
-    let len = GetClassNameW(hwnd, &mut class_buf);
-    if len <= 0 {
-      return BOOL(1);
-    }
-    let class = String::from_utf16_lossy(&class_buf[..len as usize]);
-    if class != "Chrome_WidgetWin_1" {
-      return BOOL(1);
+    // 只看顶层窗口：已有父窗口的是子窗口（已收编的在 claimed 里，上面已排除）。
+    if let Ok(parent) = GetParent(hwnd) {
+      if !parent.0.is_null() {
+        return BOOL(1);
+      }
     }
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 || pid == ctx.own_pid {
       return BOOL(1);
     }
-    if let Some(target) = ctx.target_pid {
-      if pid != target {
-        return BOOL(1);
+    let mut class_buf = [0u16; 128];
+    let class_len = GetClassNameW(hwnd, &mut class_buf);
+    let class = if class_len > 0 {
+      String::from_utf16_lossy(&class_buf[..class_len as usize])
+    } else {
+      String::new()
+    };
+    let title_len = GetWindowTextLengthW(hwnd).max(0) as usize;
+    let title = if title_len > 0 {
+      let mut buf = vec![0u16; title_len + 1];
+      let copied = GetWindowTextW(hwnd, &mut buf);
+      if copied > 0 {
+        String::from_utf16_lossy(&buf[..copied as usize])
+      } else {
+        String::new()
       }
-    }
-    // 顶层窗口：无父窗口（已收编的子窗口 parent 是叠号，上面已排除 claimed）。
-    if let Ok(parent) = GetParent(hwnd) {
-      if !parent.0.is_null() {
-        return BOOL(1);
-      }
-    }
-    if GetWindowTextLengthW(hwnd) <= 0 {
-      return BOOL(1);
-    }
+    } else {
+      String::new()
+    };
     let mut rect = RECT::default();
-    if GetWindowRect(hwnd, &mut rect).is_err() {
-      return BOOL(1);
-    }
-    let area = ((rect.right - rect.left).max(0) as i64) * ((rect.bottom - rect.top).max(0) as i64);
-    if area <= 0 {
-      return BOOL(1);
-    }
-    // 有目标 PID 时同进程可能有多个窗口（主窗+弹窗），取最大；无 PID 时同理。
-    if ctx.best.is_none_or(|(_, best_area)| area > best_area) {
-      ctx.best = Some((raw, area));
-    }
+    let area = if GetWindowRect(hwnd, &mut rect).is_ok() {
+      ((rect.right - rect.left).max(0) as i64) * ((rect.bottom - rect.top).max(0) as i64)
+    } else {
+      0
+    };
+    ctx.candidates.push(WindowCandidate {
+      hwnd: raw,
+      pid,
+      class,
+      title,
+      area,
+      visible: IsWindowVisible(hwnd).as_bool(),
+    });
     BOOL(1)
   }
 
+  fn is_aliasmode_main_window(c: &WindowCandidate) -> bool {
+    // AliasMode 主窗口标题就是应用名；环境浏览器窗口标题是网页标题。
+    c.title.trim().eq_ignore_ascii_case("aliasmode")
+  }
+
+  fn is_chromium_window(c: &WindowCandidate) -> bool {
+    c.class == "Chrome_WidgetWin_1" || c.class.starts_with("Chrome_WidgetWin_")
+  }
+
+  /// 定位环境浏览器窗口。返回 (hwnd, 诊断摘要)；失败返回带诊断的中文原因。
+  /// 匹配分级：调试端口 PID+Chromium 类 > PID 任意类 > 标题含环境名 >
+  /// 未占用 Chromium 最大窗口。任一级命中即用，诊断里写清走的哪级。
   fn find_browser_window(
     profile_id: &str,
+    profile_name: Option<&str>,
     debug_port: Option<u16>,
     parent_raw: isize,
-  ) -> Option<isize> {
+  ) -> Result<(isize, String), String> {
     let claimed: Vec<isize> = {
       let guard = lock();
       guard
@@ -223,33 +259,92 @@ mod imp {
     };
     let target_pid = debug_port.and_then(pid_listening_on_port);
     let mut ctx = EnumCtx {
-      target_pid,
       parent_raw,
       own_pid: std::process::id(),
       claimed,
-      best: None,
+      candidates: Vec::new(),
     };
     unsafe {
       let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
     }
-    if let Some((hwnd, _)) = ctx.best {
-      return Some(hwnd);
-    }
-    // PID 精确匹配失败（监听进程与窗口进程不一致等）：放宽为未占用 Chromium 窗口。
-    if target_pid.is_some() {
-      ctx.target_pid = None;
-      ctx.best = None;
-      unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
+    let usable: Vec<&WindowCandidate> = ctx
+      .candidates
+      .iter()
+      .filter(|c| c.area > 0 && !is_aliasmode_main_window(c))
+      .collect();
+    let chromium_count = usable.iter().filter(|c| is_chromium_window(c)).count();
+    let pid_match_count = target_pid
+      .map(|pid| usable.iter().filter(|c| c.pid == pid).count())
+      .unwrap_or(0);
+    let diag_head = format!(
+      "调试端口{}、监听PID{}、顶层候选{}个（Chromium类{}个、PID命中{}个）",
+      if debug_port.is_some() { "已拿到" } else { "未拿到" },
+      if target_pid.is_some() { "已反查" } else { "未反查到" },
+      usable.len(),
+      chromium_count,
+      pid_match_count,
+    );
+    let pick_largest = |mut pool: Vec<&WindowCandidate>| -> Option<WindowCandidate> {
+      pool.sort_by_key(|c| std::cmp::Reverse(c.area));
+      pool.first().map(|c| (*c).clone())
+    };
+    // 1) PID 精确命中 + Chromium 类（标题可为空，启动初期标题可能还没刷出来）。
+    if let Some(pid) = target_pid {
+      let pool: Vec<&WindowCandidate> = usable
+        .iter()
+        .copied()
+        .filter(|c| c.pid == pid && is_chromium_window(c))
+        .collect();
+      if let Some(found) = pick_largest(pool) {
+        return Ok((found.hwnd, format!("{diag_head}，按PID+Chromium类选中窗口")));
       }
-      return ctx.best.map(|(hwnd, _)| hwnd);
+      // 2) PID 命中但类名不是标准 Chromium 类（引擎改类名时兜底），要求可见有标题。
+      let pool: Vec<&WindowCandidate> = usable
+        .iter()
+        .copied()
+        .filter(|c| c.pid == pid && c.visible && !c.title.trim().is_empty())
+        .collect();
+      if let Some(found) = pick_largest(pool) {
+        return Ok((
+          found.hwnd,
+          format!("{diag_head}，按PID选中窗口（类名{}）", found.class),
+        ));
+      }
     }
-    None
+    // 3) 标题含环境名（部分引擎把环境名写进窗口标题）。
+    if let Some(name) = profile_name.map(str::trim).filter(|n| !n.is_empty()) {
+      let pool: Vec<&WindowCandidate> = usable
+        .iter()
+        .copied()
+        .filter(|c| c.visible && c.title.contains(name))
+        .collect();
+      if let Some(found) = pick_largest(pool) {
+        return Ok((found.hwnd, format!("{diag_head}，按标题含环境名选中窗口")));
+      }
+    }
+    // 4) 回退：未被其他环境占用的可见 Chromium 顶层窗口取最大者。
+    //    注意此级可能误选用户自己的 Chrome 窗口，仅在前面全落空时使用，
+    //    且要求有标题（排除启动中的空白壳窗口）。
+    let pool: Vec<&WindowCandidate> = usable
+      .iter()
+      .copied()
+      .filter(|c| is_chromium_window(c) && c.visible && !c.title.trim().is_empty())
+      .collect();
+    if let Some(found) = pick_largest(pool) {
+      return Ok((
+        found.hwnd,
+        format!("{diag_head}，PID未命中，回退选中最大Chromium窗口"),
+      ));
+    }
+    Err(format!(
+      "未找到环境窗口（{diag_head}）。环境可能还在启动，或是 Firefox 环境（不支持内嵌）"
+    ))
   }
 
   /// 收编环境窗口进叠号主窗口并定位到 rect。窗口还没出现时返回 Err，上层重试。
   pub fn embed_window(
     profile_id: &str,
+    profile_name: Option<&str>,
     debug_port: Option<u16>,
     parent_raw: isize,
     rect: EmbedRect,
@@ -273,8 +368,13 @@ mod imp {
         }
       }
     }
-    let raw = find_browser_window(profile_id, debug_port, parent_raw)
-      .ok_or_else(|| "还没找到环境浏览器窗口（可能还在启动，或是 Firefox 环境）".to_string())?;
+    let (raw, diag) = match find_browser_window(profile_id, profile_name, debug_port, parent_raw) {
+      Ok(found) => found,
+      Err(err) => {
+        set_diagnostic(profile_id, err.clone());
+        return Err(err);
+      }
+    };
     let hwnd = hwnd_of(raw);
     unsafe {
       if !IsWindow(Some(hwnd)).as_bool() {
@@ -292,8 +392,11 @@ mod imp {
       };
       // 最小化状态先还原，否则收编后尺寸异常。
       let _ = ShowWindow(hwnd, SW_RESTORE);
-      SetParent(hwnd, Some(hwnd_of(parent_raw)))
-        .map_err(|err| format!("内嵌环境窗口失败（SetParent）：{err}"))?;
+      if let Err(err) = SetParent(hwnd, Some(hwnd_of(parent_raw))) {
+        let msg = format!("收编被拒绝（SetParent 失败）：{err}。{diag}");
+        set_diagnostic(profile_id, msg.clone());
+        return Err(msg);
+      }
       let child_style = (original_style
         & !((WS_POPUP.0
           | WS_CAPTION.0
@@ -307,7 +410,7 @@ mod imp {
         & !((WS_EX_APPWINDOW.0 | WS_EX_TOPMOST.0) as isize))
         | WS_EX_CONTROLPARENT.0 as isize;
       SetWindowLongPtrW(hwnd, GWL_EXSTYLE, child_ex_style);
-      let _ = SetWindowPos(
+      let placed = SetWindowPos(
         hwnd,
         Some(HWND_TOP),
         rect.x,
@@ -316,6 +419,8 @@ mod imp {
         rect.height.max(1),
         SWP_FRAMECHANGED | SWP_NOACTIVATE,
       );
+      let style_ok =
+        GetWindowLongPtrW(hwnd, GWL_STYLE) & (WS_CHILD.0 as isize) != 0;
       // 校验确实挂到了叠号主窗口下，失败回滚样式避免窗口变残。
       let parent_ok = GetParent(hwnd)
         .map(|parent| parent.0 as isize == parent_raw)
@@ -333,7 +438,11 @@ mod imp {
           original_rect.height,
           SWP_FRAMECHANGED | SWP_NOZORDER,
         );
-        return Err("内嵌环境窗口失败（父窗口校验未通过），已回退独立窗口".to_string());
+        let msg = format!(
+          "内嵌环境窗口失败（父窗口校验未通过），已回退独立窗口。{diag}"
+        );
+        set_diagnostic(profile_id, msg.clone());
+        return Err(msg);
       }
       let mut guard = lock();
       guard.windows.insert(
@@ -350,6 +459,21 @@ mod imp {
         },
       );
       guard.errors.remove(profile_id);
+      guard.diagnostics.insert(
+        profile_id.to_string(),
+        format!(
+          "{diag}；SetParent 成功、子窗口样式{}、定位{}",
+          if style_ok { "已生效" } else { "未生效" },
+          if placed.is_ok() { "成功" } else { "失败" },
+        ),
+      );
+    }
+    // 收编后强制显示并重绘，避免白屏/被父窗口内容盖住。
+    unsafe {
+      let _ = ShowWindow(hwnd, SW_SHOW);
+      let _ = BringWindowToTop(hwnd);
+      let _ = InvalidateRect(Some(hwnd), None, true);
+      let _ = UpdateWindow(hwnd);
     }
     Ok(())
   }
@@ -381,6 +505,9 @@ mod imp {
           rect.height.max(1),
           SWP_NOACTIVATE,
         );
+        let _ = BringWindowToTop(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, true);
+        let _ = UpdateWindow(hwnd);
       } else {
         let _ = ShowWindow(hwnd, SW_HIDE);
       }
@@ -475,6 +602,7 @@ mod imp {
     let rec = {
       let mut guard = lock();
       guard.errors.remove(profile_id);
+      guard.diagnostics.remove(profile_id);
       guard.windows.remove(profile_id)
     };
     if let Some(rec) = rec {
@@ -518,12 +646,14 @@ mod stub {
       embedded: false,
       popped_out: false,
       error: None,
+      detail: None,
     }
   }
   pub fn set_error(_profile_id: &str, _message: String) {}
   pub fn clear_error(_profile_id: &str) {}
   pub fn embed_window(
     _profile_id: &str,
+    _profile_name: Option<&str>,
     _debug_port: Option<u16>,
     _parent_raw: isize,
     _rect: EmbedRect,

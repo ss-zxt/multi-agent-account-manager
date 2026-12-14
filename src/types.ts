@@ -324,6 +324,7 @@ export interface AliasmodeEmbedState {
   embedded: boolean;
   poppedOut: boolean;
   error: string | null;
+  detail?: string | null;
 }
 
 export interface AliasmodeStatus {

@@ -1520,4 +1520,7 @@ export const english = {
   "弹出窗口": "Pop out",
   "重新嵌入": "Re-embed",
   "环境窗口内嵌后会显示在这里；没出现时点「重新嵌入」，或在独立窗口里继续使用。": "The profile window will appear here once embedded. If it doesn't, click Re-embed or keep using the separate window.",
+  "点标题行「重新嵌入」重试，或在独立窗口里继续使用。": "Click Re-embed in the title bar to retry, or keep using the separate window.",
+  "环境在独立窗口中运行，点标题行「重新嵌入」收回叠号。": "The profile is running in a separate window. Click Re-embed in the title bar to bring it back into Diehao.",
+  "环境窗口内嵌后会显示在这里；没出现时点标题行「重新嵌入」，或在独立窗口里继续使用。": "The profile window will appear here once embedded. If it doesn't, click Re-embed in the title bar or keep using the separate window.",
 } as const;
