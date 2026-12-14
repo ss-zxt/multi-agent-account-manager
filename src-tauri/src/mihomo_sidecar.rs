@@ -2990,6 +2990,65 @@ mod desktop_runtime {
     Ok(result)
   }
 
+
+  /// 单个订阅节点的 IP 质量检测：临时起 mihomo 单节点监听，经它查质量接口
+  /// （批量测质量逐个调用，草稿未保存的节点也能测）。
+  pub async fn probe_node_quality_temp(
+    app: &AppHandle,
+    node: &SubscriptionNode,
+    bypass_tun: bool,
+    enable_ipv6: bool,
+    account_timezone: Option<&str>,
+  ) -> Result<crate::platform::ProxyIpQuality, String> {
+    let bin = resolve_mihomo_binary()?;
+    let ports = allocate_free_ports(2)?;
+    let port = ports[0];
+    let controller_port = ports[1];
+    let bypass_iface = if bypass_tun {
+      detect_physical_bypass_interface()
+    } else {
+      None
+    };
+    let entries = [(port, node, bypass_tun)];
+    let secret = new_controller_secret();
+    let built = build_mihomo_config(
+      &entries,
+      None,
+      None,
+      &[],
+      bypass_iface.as_deref(),
+      enable_ipv6,
+      controller_port,
+      &secret,
+    )?;
+    let (work_dir, cfg_path) = write_mihomo_config(app, "mihomo-node-quality", &built.config)?;
+    let mut child = match spawn_mihomo_process(&bin, &work_dir, &cfg_path) {
+      Ok(c) => c,
+      Err(err) => {
+        let _ = std::fs::remove_file(&cfg_path);
+        return Err(err);
+      }
+    };
+    if let Err(err) = wait_port_ready(controller_port, &mut child).await {
+      let _ = child.kill();
+      let _ = child.wait();
+      let _ = std::fs::remove_file(&cfg_path);
+      return Err(err);
+    }
+    let local_proxy = format!("http://127.0.0.1:{port}");
+    let res = crate::platform::probe_proxy_ip_quality(&local_proxy, account_timezone).await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&cfg_path);
+    let mut result = res?;
+    result.route_label = Some(format!(
+      "[{}] {}",
+      node.protocol.to_ascii_uppercase(),
+      node.name
+    ));
+    Ok(result)
+  }
+
   async fn run_mihomo_test_batch(
     app: &AppHandle,
     bin: &PathBuf,
@@ -3155,7 +3214,8 @@ mod desktop_runtime {
 #[allow(unused_imports)]
 pub use desktop_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
-  probe_chained_ip_quality_temp, probe_chained_proxy_temp, shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
+  probe_chained_ip_quality_temp, probe_chained_proxy_temp, probe_node_quality_temp, shutdown_all,
+  sync_pools, sync_runtime, test_subscription_nodes_temp,
 };
 
 #[cfg(mobile)]
@@ -3177,6 +3237,17 @@ pub fn get_chained_account_proxy(_account_uuid: &str) -> Option<Url> {
 #[allow(dead_code)]
 pub fn get_relay_local_proxy() -> Option<Url> {
   None
+}
+
+#[cfg(not(desktop))]
+pub async fn probe_node_quality_temp(
+  _app: &tauri::AppHandle,
+  _node: &SubscriptionNode,
+  _bypass_tun: bool,
+  _enable_ipv6: bool,
+  _account_timezone: Option<&str>,
+) -> Result<crate::platform::ProxyIpQuality, String> {
+  Err("移动端暂不支持订阅节点质量检测".to_string())
 }
 
 #[cfg(not(desktop))]
@@ -3603,6 +3674,7 @@ default            192.168.1.1        UGScIg                en0
       bypass_tun: true,
       dynamic_rotating: false,
       updated_at_ms: 0,
+      node_stats: Default::default(),
     };
     let relay_cfg = crate::storage::RelayProxyConfig {
       enabled: true,

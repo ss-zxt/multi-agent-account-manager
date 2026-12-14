@@ -2415,6 +2415,7 @@ mod tests {
         bypass_tun: true,
         dynamic_rotating: false,
         updated_at_ms: 1700000000000,
+        node_stats: Default::default(),
       }],
       provider_order: Vec::new(),
     };

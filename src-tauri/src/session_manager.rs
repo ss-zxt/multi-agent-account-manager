@@ -24,7 +24,7 @@ use crate::storage::{
   GroupMediaAttachment, GroupMemberRole, GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode,
   NoteRecord, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 #[cfg(desktop)]
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
@@ -5222,6 +5222,18 @@ pub struct ManagerSnapshot {
   pub remote_hosts: Vec<crate::storage::RemoteHostPresence>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolNodeStatInput {
+  pub node_id: String,
+  #[serde(default)]
+  pub latency_ms: Option<u64>,
+  #[serde(default)]
+  pub latency_ok: Option<bool>,
+  #[serde(default)]
+  pub quality_label: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyPoolNodeTestResult {
@@ -8417,6 +8429,114 @@ impl SessionManager {
   }
 
   #[allow(clippy::too_many_arguments)]
+
+  /// 把节点测速 / 质量结果写回代理池缓存并持久化（池不存在则静默跳过）。
+  async fn record_pool_node_stat(
+    &self,
+    app: &AppHandle,
+    pool_id: &str,
+    node_id: &str,
+    latency: Option<(bool, u64)>,
+    quality_label: Option<String>,
+  ) {
+    self
+      .record_pool_node_stats_inner(app, pool_id, &[(node_id.to_string(), latency, quality_label)])
+      .await;
+  }
+
+  async fn record_pool_node_stats_inner(
+    &self,
+    app: &AppHandle,
+    pool_id: &str,
+    entries: &[(String, Option<(bool, u64)>, Option<String>)],
+  ) {
+    if entries.is_empty() {
+      return;
+    }
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(pool) = locked.store.proxy_pools.iter_mut().find(|p| p.id == pool_id) else {
+        return;
+      };
+      let now = now_ms();
+      for (node_id, latency, quality_label) in entries {
+        if node_id.trim().is_empty() {
+          continue;
+        }
+        let stat = pool.node_stats.entry(node_id.clone()).or_default();
+        if let Some((ok, ms)) = latency {
+          stat.latency_ok = Some(*ok);
+          stat.latency_ms = if *ok { Some(*ms) } else { None };
+          stat.latency_at_ms = Some(now);
+        }
+        if let Some(label) = quality_label {
+          stat.quality_label = Some(label.clone());
+          stat.quality_at_ms = Some(now);
+        }
+      }
+      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+        return;
+      }
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
+  /// 前端补记节点统计（新建池测速/测质量后保存，再把结果落到新池上）。
+  pub async fn record_pool_node_stats(
+    &self,
+    app: &AppHandle,
+    pool_id: &str,
+    stats: Vec<PoolNodeStatInput>,
+  ) -> Result<ManagerSnapshot, String> {
+    let entries: Vec<(String, Option<(bool, u64)>, Option<String>)> = stats
+      .into_iter()
+      .map(|st| {
+        let latency = st.latency_ok.map(|ok| (ok, st.latency_ms.unwrap_or(0)));
+        (st.node_id, latency, st.quality_label)
+      })
+      .collect();
+    self.record_pool_node_stats_inner(app, pool_id, &entries).await;
+    Ok(self.get_snapshot().await)
+  }
+
+  /// 单节点 IP 质量（批量测质量逐个调用）：订阅节点走临时 mihomo 监听，
+  /// 手动节点直连代理查；有 pool_id 时结果写入节点缓存。
+  #[allow(clippy::too_many_arguments)]
+  pub async fn probe_pool_node_quality(
+    &self,
+    app: &AppHandle,
+    pool_id: Option<&str>,
+    node_id: &str,
+    subscription_node: Option<SubscriptionNode>,
+    raw_proxy: Option<&str>,
+    bypass_tun: bool,
+    enable_ipv6: Option<bool>,
+  ) -> Result<platform::ProxyIpQuality, String> {
+    let enable_ipv6 = if let Some(v) = enable_ipv6 {
+      v
+    } else {
+      self.inner.lock().await.store.settings.relay_proxy.enable_ipv6
+    };
+    let result = if let Some(node) = subscription_node {
+      crate::mihomo_sidecar::probe_node_quality_temp(app, &node, bypass_tun, enable_ipv6, None)
+        .await?
+    } else if let Some(raw) = raw_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+      let resolved = platform::resolve_proxy_url_template(raw, "muse", "probe000", Some("probe"));
+      platform::probe_proxy_ip_quality(&resolved, None).await?
+    } else {
+      return Err("缺少要检测的节点".to_string());
+    };
+    if let Some(pid) = pool_id.map(str::trim).filter(|s| !s.is_empty()) {
+      let label = format!("{}·{}风险", result.line_type, result.risk_level);
+      self
+        .record_pool_node_stat(app, pid, node_id, None, Some(label))
+        .await;
+    }
+    Ok(result)
+  }
+
   pub async fn test_account_proxy(
     &self,
     app: &AppHandle,
@@ -8483,6 +8603,16 @@ impl SessionManager {
         platform::probe_proxy_exit_ip(&proxy_str)
       );
       let mut result = res?;
+      if pinned {
+        if let (Some(pid), Some(nid)) = (
+          clean_pool_id,
+          proxy_pool_node_id.map(str::trim).filter(|v| !v.is_empty()),
+        ) {
+          self
+            .record_pool_node_stat(app, pid, nid, Some((result.ok, result.latency_ms)), None)
+            .await;
+        }
+      }
       result.route_label = Some(route_tag.clone());
       if let Some((ip, loc)) = exit_info {
         let loc_part = loc
@@ -8641,6 +8771,14 @@ impl SessionManager {
         account_timezone.as_deref(),
       )
       .await?;
+      if pinned {
+        if let Some(nid) = proxy_pool_node_id.map(str::trim).filter(|v| !v.is_empty()) {
+          let label = format!("{}·{}风险", result.line_type, result.risk_level);
+          self
+            .record_pool_node_stat(app, pool_id, nid, None, Some(label))
+            .await;
+        }
+      }
       result.route_label = Some(format!(
         "池「{}」· {} ({})",
         pool_name,
@@ -8947,6 +9085,18 @@ impl SessionManager {
         None
       };
 
+      let mut node_stats = prev_pool
+        .as_ref()
+        .map(|p| p.node_stats.clone())
+        .unwrap_or_default();
+      {
+        let valid_ids: std::collections::HashSet<String> = sub_nodes
+          .iter()
+          .map(|n| n.id.clone())
+          .chain(proxies.iter().map(|p| format!("manual:{p}")))
+          .collect();
+        node_stats.retain(|k, _| valid_ids.contains(k));
+      }
       let pool = ProxyPool {
         id: resolved_id.clone(),
         name: name.to_string(),
@@ -8959,6 +9109,7 @@ impl SessionManager {
         bypass_tun,
         dynamic_rotating,
         updated_at_ms: now_ms(),
+        node_stats,
       };
       let prev_dynamic_rotating = prev_pool.as_ref().map(|p| p.dynamic_rotating);
       if let Some(pos) = locked.store.proxy_pools.iter().position(|p| p.id == resolved_id) {
@@ -9352,6 +9503,7 @@ impl SessionManager {
   pub async fn test_proxy_pool(
     &self,
     app: &AppHandle,
+    pool_id: Option<&str>,
     raw_provider: &str,
     raw_proxies: &[String],
     subscription_nodes: Option<Vec<SubscriptionNode>>,
@@ -9412,6 +9564,19 @@ impl SessionManager {
         results.push(item);
       }
     }
+    if let Some(pid) = pool_id.map(str::trim).filter(|v| !v.is_empty()) {
+      let entries: Vec<(String, Option<(bool, u64)>, Option<String>)> = results
+        .iter()
+        .map(|r| {
+          (
+            format!("manual:{}", r.proxy),
+            Some((r.ok, r.latency_ms)),
+            None,
+          )
+        })
+        .collect();
+      self.record_pool_node_stats_inner(app, pid, &entries).await;
+    }
 
     if has_active_sub {
       let sub_res = crate::mihomo_sidecar::test_subscription_nodes_temp(
@@ -9438,6 +9603,17 @@ impl SessionManager {
             message: err,
           }),
         }
+      }
+      if let Some(pid) = pool_id.map(str::trim).filter(|v| !v.is_empty()) {
+        let entries: Vec<(String, Option<(bool, u64)>, Option<String>)> = results
+          .iter()
+          .filter_map(|r| {
+            r.node_id
+              .clone()
+              .map(|nid| (nid, Some((r.ok, r.latency_ms)), None))
+          })
+          .collect();
+        self.record_pool_node_stats_inner(app, pid, &entries).await;
       }
     }
     Ok(results)

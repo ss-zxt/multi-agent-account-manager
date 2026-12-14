@@ -422,6 +422,14 @@ export interface SubscriptionNode {
   enabled: boolean;
 }
 
+export interface ProxyNodeStat {
+  latencyMs?: number | null;
+  latencyOk?: boolean | null;
+  latencyAtMs?: number | null;
+  qualityLabel?: string | null;
+  qualityAtMs?: number | null;
+}
+
 export interface ProxyPool {
   id: string;
   name: string;
@@ -431,6 +439,7 @@ export interface ProxyPool {
   nodeFilter?: string | null;
   subscriptionNodes?: SubscriptionNode[];
   subscriptionUpdatedAtMs?: number | null;
+  nodeStats?: Record<string, ProxyNodeStat>;
   bypassTun?: boolean;
   dynamicRotating?: boolean;
 }

@@ -1376,6 +1376,7 @@ async fn test_proxy_pool(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
+  pool_id: Option<String>,
   provider_id: String,
   raw_proxies: Vec<String>,
   subscription_nodes: Option<Vec<SubscriptionNode>>,
@@ -1388,6 +1389,7 @@ async fn test_proxy_pool(
   mgr
     .test_proxy_pool(
       &app,
+      pool_id.as_deref(),
       &provider_id,
       &raw_proxies,
       subscription_nodes,
@@ -1395,6 +1397,50 @@ async fn test_proxy_pool(
       enable_ipv6,
     )
     .await
+}
+
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn probe_pool_node_quality(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  pool_id: Option<String>,
+  node_id: String,
+  subscription_node: Option<SubscriptionNode>,
+  raw_proxy: Option<String>,
+  bypass_tun: Option<bool>,
+  enable_ipv6: Option<bool>,
+) -> Result<ProxyIpQuality, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以检测节点 IP 质量".to_string());
+  }
+  mgr
+    .probe_pool_node_quality(
+      &app,
+      pool_id.as_deref(),
+      &node_id,
+      subscription_node,
+      raw_proxy.as_deref(),
+      bypass_tun.unwrap_or(true),
+      enable_ipv6,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn record_pool_node_stats(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  pool_id: String,
+  stats: Vec<session_manager::PoolNodeStatInput>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以记录节点统计".to_string());
+  }
+  mgr.record_pool_node_stats(&app, &pool_id, stats).await
 }
 
 #[tauri::command]
@@ -3833,6 +3879,7 @@ pub(crate) async fn web_invoke_dispatch(
       web_result_to_value(__result)
     }
     "test_proxy_pool" => {
+      let pool_id = web_arg_opt_str(args, "poolId");
       let provider_id = web_arg_str(args, "providerId")?;
       let raw_proxies: Vec<String> = web_arg_de(args, "rawProxies")?;
       let subscription_nodes: Option<Vec<SubscriptionNode>> = web_arg_de(args, "subscriptionNodes")?;
@@ -3842,6 +3889,7 @@ pub(crate) async fn web_invoke_dispatch(
       mgr
           .test_proxy_pool(
             &app,
+            pool_id.as_deref(),
             &provider_id,
             &raw_proxies,
             subscription_nodes,
@@ -3850,6 +3898,34 @@ pub(crate) async fn web_invoke_dispatch(
           )
           .await
       }.await;
+      web_result_to_value(__result)
+    }
+    "probe_pool_node_quality" => {
+      let pool_id = web_arg_opt_str(args, "poolId");
+      let node_id = web_arg_str(args, "nodeId")?;
+      let subscription_node: Option<SubscriptionNode> = web_arg_de(args, "subscriptionNode")?;
+      let raw_proxy = web_arg_opt_str(args, "rawProxy");
+      let bypass_tun = web_arg_opt_bool(args, "bypassTun");
+      let enable_ipv6 = web_arg_opt_bool(args, "enableIpv6");
+      let __result = async {
+      mgr
+          .probe_pool_node_quality(
+            &app,
+            pool_id.as_deref(),
+            &node_id,
+            subscription_node,
+            raw_proxy.as_deref(),
+            bypass_tun.unwrap_or(true),
+            enable_ipv6,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "record_pool_node_stats" => {
+      let pool_id = web_arg_str(args, "poolId")?;
+      let stats: Vec<session_manager::PoolNodeStatInput> = web_arg_de(args, "stats")?;
+      let __result = async { mgr.record_pool_node_stats(&app, &pool_id, stats).await }.await;
       web_result_to_value(__result)
     }
     "check_accounts_proxy_health" => {
@@ -4980,6 +5056,8 @@ pub fn run() {
       rotate_account_proxy_session,
       delete_proxy_pool,
       test_proxy_pool,
+      probe_pool_node_quality,
+      record_pool_node_stats,
       check_accounts_proxy_health,
       copy_account_cookie,
       import_account_cookies,

@@ -11067,6 +11067,12 @@ body.wx-col-resizing * {
   background: rgba(220, 38, 38, 0.12);
 }
 
+.pool-sub-latency.quality {
+  margin-left: 6px;
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.12);
+}
+
 .pool-sub-latency.pending {
   color: var(--wx-text-sub, var(--text-sub));
   background: rgba(128, 128, 128, 0.12);
@@ -11085,6 +11091,11 @@ body.wx-col-resizing * {
 :root[data-theme="dark"] .pool-sub-latency.slow {
   color: #fb923c;
   background: rgba(234, 88, 12, 0.16);
+}
+
+:root[data-theme="dark"] .pool-sub-latency.quality {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.18);
 }
 
 :root[data-theme="dark"] .pool-sub-latency.err {

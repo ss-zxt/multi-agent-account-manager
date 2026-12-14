@@ -73,6 +73,7 @@ import type {
   ProviderId,
   ProviderInfo,
   ProxyPool,
+  ProxyNodeStat,
   ProxyIpQuality,
   ProxyTestResult,
   QuotaDetail,
@@ -180,6 +181,31 @@ type ProxyPoolSubLatency = {
   message: string;
 };
 
+
+const NODE_STAT_STALE_MS = 24 * 60 * 60 * 1000;
+
+/// 节点名后缀：` · 268ms · 家宽·中风险`，超 24 小时加 `·旧`；都没测返回空。
+function nodeStatSuffix(stat: ProxyNodeStat | undefined | null): string {
+  if (!stat) return "";
+  const parts: string[] = [];
+  let stale = false;
+  const now = Date.now();
+  if (stat.latencyOk != null) {
+    parts.push(stat.latencyOk && stat.latencyMs != null ? `${stat.latencyMs}ms` : t("失败"));
+    if (stat.latencyAtMs && now - stat.latencyAtMs > NODE_STAT_STALE_MS) stale = true;
+  }
+  if (stat.qualityLabel) {
+    parts.push(stat.qualityLabel);
+    if (stat.qualityAtMs && now - stat.qualityAtMs > NODE_STAT_STALE_MS) stale = true;
+  }
+  if (parts.length === 0) return "";
+  return ` · ${parts.join(" · ")}${stale ? `·${t("旧")}` : ""}`;
+}
+
+function poolNodeStat(pool: ProxyPool | null | undefined, nodeId: string): ProxyNodeStat | undefined {
+  return pool?.nodeStats?.[nodeId];
+}
+
 type AccountProxyHealthResult = {
   providerId: ProviderId;
   uuid: string;
@@ -281,6 +307,11 @@ type ModalMode =
       subFetching?: boolean;
       subError?: string;
       subTestMap?: Record<string, ProxyPoolSubLatency>;
+      qualityMap?: Record<string, { ok: boolean; label: string }>;
+      qualityTesting?: boolean;
+      qualityDone?: number;
+      qualityTotal?: number;
+      qualityCancel?: boolean;
       testing?: boolean;
       testResults?: ProxyPoolNodeTestResult[];
       saving?: boolean;
@@ -6941,11 +6972,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             .filter((n) => n.enabled)
             .map((n) => ({
               id: n.id,
-              label: `[${n.protocol.toUpperCase()}] ${n.name}`,
+              label: `[${n.protocol.toUpperCase()}] ${n.name}${nodeStatSuffix(poolNodeStat(selectedPool, n.id))}`,
             })),
           ...selectedPool.proxies.map((p) => ({
             id: `manual:${p}`,
-            label: t("[手动] {0}", p),
+            label: `${t("[手动] {0}", p)}${nodeStatSuffix(poolNodeStat(selectedPool, `manual:${p}`))}`,
           })),
         ]
       : [];
@@ -8002,7 +8033,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const saving = Boolean(ppModal.saving);
     const testing = Boolean(ppModal.testing);
     const subFetching = Boolean(ppModal.subFetching);
-    const busyPool = saving || testing || subFetching;
+    const busyPool = saving || testing || subFetching || Boolean(ppModal.qualityTesting);
     const editing = Boolean(ppModal.poolId);
     const poolAccounts = state.accounts;
     const providerMap = new Map(state.providers.map((p) => [p.id, localizeProviderShortName(p)]));
@@ -8027,16 +8058,52 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       filterTerms.length === 0 || filterTerms.some((term) => name.toLowerCase().includes(term));
     const visibleSubNodes = ppModal.subNodes.filter((n) => matchesSubFilter(n.name));
     const enabledSubCount = ppModal.subNodes.filter((n) => n.enabled).length;
-    const hasSubLatencies = Object.keys(ppModal.subTestMap ?? {}).length > 0;
+    const currentPoolForStats = ppModal.poolId
+      ? pools.find((p) => p.id === ppModal.poolId) ?? null
+      : null;
+    const hasSubLatencies =
+      Object.keys(ppModal.subTestMap ?? {}).length > 0 ||
+      Object.keys(currentPoolForStats?.nodeStats ?? {}).length > 0;
+    const qualityTesting = Boolean(ppModal.qualityTesting);
+    const renderNodeQuality = (nodeId: string) => {
+      const fresh = ppModal.qualityMap?.[nodeId];
+      if (fresh) {
+        return `<span class="pool-sub-latency ${fresh.ok ? "quality" : "err"}">${escapeHtml(fresh.ok ? fresh.label : t("质量未知"))}</span>`;
+      }
+      const stat = poolNodeStat(currentPoolForStats, nodeId);
+      if (stat?.qualityLabel) {
+        const stale =
+          stat.qualityAtMs && Date.now() - stat.qualityAtMs > NODE_STAT_STALE_MS
+            ? `·${t("旧")}`
+            : "";
+        return `<span class="pool-sub-latency quality">${escapeHtml(stat.qualityLabel + stale)}</span>`;
+      }
+      return "";
+    };
     const renderSubLatency = (n: SubscriptionNode) => {
+      const quality = renderNodeQuality(n.id);
       if (testing && n.enabled) {
-        return `<span class="pool-sub-latency pending">${tHtml("测速中")}</span>`;
+        return `<span class="pool-sub-latency pending">${tHtml("测速中")}</span>${quality}`;
       }
       const result = ppModal.subTestMap?.[n.id];
-      if (!result) return "";
+      if (!result) {
+        const stat = poolNodeStat(currentPoolForStats, n.id);
+        if (stat?.latencyOk != null) {
+          const stale =
+            stat.latencyAtMs && Date.now() - stat.latencyAtMs > NODE_STAT_STALE_MS
+              ? `·${t("旧")}`
+              : "";
+          if (stat.latencyOk && stat.latencyMs != null) {
+            const cls = stat.latencyMs < 300 ? "fast" : stat.latencyMs <= 1000 ? "medium" : "slow";
+            return `<span class="pool-sub-latency ${cls}">${stat.latencyMs}ms${stale}</span>${quality}`;
+          }
+          return `<span class="pool-sub-latency err">${tHtml("失败")}${stale}</span>${quality}`;
+        }
+        return quality;
+      }
       if (result.ok) {
         const cls = result.latencyMs < 300 ? "fast" : result.latencyMs <= 1000 ? "medium" : "slow";
-        return `<span class="pool-sub-latency ${cls}" title="${escapeHtml(result.message || `${result.latencyMs}ms`)}">${result.latencyMs}ms</span>`;
+        return `<span class="pool-sub-latency ${cls}" title="${escapeHtml(result.message || `${result.latencyMs}ms`)}">${result.latencyMs}ms</span>${quality}`;
       }
       const shortErr = /403|451|受限|封锁|拦截/.test(result.message)
         ? t("受限")
@@ -8047,7 +8114,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             : /\btimeout\b(?!\s*=)|超时/i.test(result.message)
               ? t("超时")
               : t("失败");
-      return `<span class="pool-sub-latency err" title="${escapeHtml(result.message)}">${shortErr}</span>`;
+      return `<span class="pool-sub-latency err" title="${escapeHtml(result.message)}">${shortErr}</span>${quality}`;
     };
 
     const relayPool = ppModal.relayPoolIdDraft
@@ -8059,11 +8126,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             .filter((n) => n.enabled)
             .map((n) => ({
               id: n.id,
-              label: `[${n.protocol.toUpperCase()}] ${n.name}`,
+              label: `[${n.protocol.toUpperCase()}] ${n.name}${nodeStatSuffix(poolNodeStat(relayPool, n.id))}`,
             })),
           ...relayPool.proxies.map((p) => ({
             id: `manual:${p}`,
-            label: t("[手动] {0}", p),
+            label: `${t("[手动] {0}", p)}${nodeStatSuffix(poolNodeStat(relayPool, `manual:${p}`))}`,
           })),
         ]
       : [];
@@ -8155,6 +8222,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     <button class="pool-source-tab ${activeTab === "manual" ? "active" : ""}" data-pool-source-tab="manual" type="button" role="tab" aria-selected="${activeTab === "manual"}" ${busyPool ? "disabled" : ""}>${tHtml("手动节点")} <span id="pool-manual-count">(${manualCount})</span></button>
                   </div>
                   <button id="pool-test-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("按「{0}」入口真实测速", testTargetShortName))}" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
+                  <button id="pool-quality-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("节点多时先用地区过滤再测质量（逐个检测防限流）"))}" ${saving || testing || subFetching ? "disabled" : ""}>${qualityTesting ? t("测质量中 {0}/{1}（点此取消）", ppModal.qualityDone ?? 0, ppModal.qualityTotal ?? 0) : t("测质量")}</button>
                 </div>
                 ${
                   activeTab === "sub"
@@ -8209,7 +8277,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                               ${ppModal.testResults
                                 .map(
                                   (r) =>
-                                    `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(r.proxy)}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}</span></div>`
+                                    `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(r.proxy)}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}${(() => { const q = ppModal.qualityMap?.[`manual:${r.proxy}`]; const stat = poolNodeStat(currentPoolForStats, `manual:${r.proxy}`); const label = q ? (q.ok ? q.label : t("质量未知")) : stat?.qualityLabel; return label ? ` · ${escapeHtml(label)}` : ""; })()}</span></div>`
                                 )
                                 .join("")}
                             </div>`
@@ -16973,6 +17041,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         if (targetTab === "sub") {
           const res = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
+            poolId: cur.poolId,
             providerId: targetProviderId,
             rawProxies: [],
             subscriptionNodes: cur.subNodes,
@@ -16995,6 +17064,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         } else {
           const lines = cur.proxiesDraft.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
           const res = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
+            poolId: cur.poolId,
             providerId: targetProviderId,
             rawProxies: lines,
             subscriptionNodes: null,
@@ -17021,6 +17091,96 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
           }
         }
+      }
+    });
+
+
+    document.querySelector("#pool-quality-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "proxy-pool" || cur.saving || cur.testing || cur.subFetching) return;
+      if (cur.qualityTesting) {
+        cur.qualityCancel = true;
+        return;
+      }
+      type QualityTarget = {
+        nodeId: string;
+        subscriptionNode: SubscriptionNode | null;
+        rawProxy: string | null;
+      };
+      let targets: QualityTarget[] = [];
+      if (cur.sourceTab === "sub") {
+        const terms = cur.subFilterDraft
+          .split(/[|,，\s]+/)
+          .map((x) => x.trim().toLowerCase())
+          .filter(Boolean);
+        targets = cur.subNodes
+          .filter(
+            (n) =>
+              n.enabled &&
+              (terms.length === 0 || terms.some((term) => n.name.toLowerCase().includes(term)))
+          )
+          .map((n) => ({ nodeId: n.id, subscriptionNode: n, rawProxy: null }));
+      } else {
+        targets = cur.proxiesDraft
+          .split(/\r?\n/)
+          .map((x) => x.trim())
+          .filter((x) => x && !x.startsWith("#"))
+          .map((line) => ({ nodeId: `manual:${line}`, subscriptionNode: null, rawProxy: line }));
+      }
+      if (targets.length === 0) {
+        cur.subError = t("请先勾选至少 1 个节点再测质量");
+        render();
+        return;
+      }
+      cur.qualityTesting = true;
+      cur.qualityCancel = false;
+      cur.qualityDone = 0;
+      cur.qualityTotal = targets.length;
+      cur.qualityMap = { ...(cur.qualityMap ?? {}) };
+      cur.subError = undefined;
+      render();
+      // 限速：并发 ≤3，且相邻两次检测启动间隔 ≥1.5 秒，防 ip-api 限流（45 次/分钟）。
+      let nextStartAt = 0;
+      let cursor = 0;
+      const worker = async () => {
+        while (!cur.qualityCancel) {
+          const idx = cursor++;
+          if (idx >= targets.length) return;
+          const waitMs = Math.max(0, nextStartAt - Date.now());
+          nextStartAt = Math.max(Date.now(), nextStartAt) + 1500;
+          if (waitMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, waitMs));
+          }
+          if (cur.qualityCancel) return;
+          const target = targets[idx];
+          try {
+            const res = await invoke<ProxyIpQuality>("probe_pool_node_quality", {
+              poolId: cur.poolId,
+              nodeId: target.nodeId,
+              subscriptionNode: target.subscriptionNode,
+              rawProxy: target.rawProxy,
+              bypassTun: cur.bypassTunDraft,
+              enableIpv6: cur.relayEnableIpv6Draft,
+            });
+            cur.qualityMap = {
+              ...(cur.qualityMap ?? {}),
+              [target.nodeId]: { ok: true, label: `${res.lineType}·${res.riskLevel}风险` },
+            };
+          } catch {
+            cur.qualityMap = {
+              ...(cur.qualityMap ?? {}),
+              [target.nodeId]: { ok: false, label: "" },
+            };
+          }
+          cur.qualityDone = (cur.qualityDone ?? 0) + 1;
+          if (modal === cur) render();
+        }
+      };
+      try {
+        await Promise.all([worker(), worker(), worker()]);
+      } finally {
+        cur.qualityTesting = false;
+        if (modal === cur) render();
       }
     });
 
@@ -20931,6 +21091,46 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
       if (saved && modal === currentModal) {
+        // 新建池时测速/测质量结果还没落库，保存后补记到新池上。
+        const pendingStats: Array<{
+          nodeId: string;
+          latencyMs: number | null;
+          latencyOk: boolean | null;
+          qualityLabel: string | null;
+        }> = [];
+        for (const [nodeId, r] of Object.entries(currentModal.subTestMap ?? {})) {
+          pendingStats.push({
+            nodeId,
+            latencyMs: r.ok ? r.latencyMs : null,
+            latencyOk: r.ok,
+            qualityLabel: null,
+          });
+        }
+        for (const r of currentModal.testResults ?? []) {
+          pendingStats.push({
+            nodeId: `manual:${r.proxy}`,
+            latencyMs: r.ok ? r.latencyMs : null,
+            latencyOk: r.ok,
+            qualityLabel: null,
+          });
+        }
+        for (const [nodeId, q] of Object.entries(currentModal.qualityMap ?? {})) {
+          if (q.ok) {
+            pendingStats.push({ nodeId, latencyMs: null, latencyOk: null, qualityLabel: q.label });
+          }
+        }
+        if (pendingStats.length > 0) {
+          const savedPool =
+            (state.proxyPools ?? []).find((pl) => pl.id === currentModal.poolId) ??
+            (state.proxyPools ?? []).find((pl) => pl.name === currentModal.nameDraft.trim());
+          if (savedPool) {
+            try {
+              await invoke("record_pool_node_stats", { poolId: savedPool.id, stats: pendingStats });
+            } catch {
+              // 补记失败不挡保存，下次测速/测质量会再写。
+            }
+          }
+        }
         await setModal({ kind: "none" });
         void refreshProxyHealth(provider.id);
       }

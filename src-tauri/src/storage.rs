@@ -741,6 +741,24 @@ fn default_proxy_pool_bypass_tun() -> bool {
   true
 }
 
+/// 节点测速 / IP 质量缓存：按节点 id（订阅节点 id 或 `manual:<代理地址>`）
+/// 挂在代理池上持久化，下拉与节点行直接显示，不必重测。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyNodeStat {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub latency_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub latency_ok: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub latency_at_ms: Option<u64>,
+  /// 如「家宽·中风险」「机房·高风险」
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub quality_label: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub quality_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyPool {
@@ -764,6 +782,8 @@ pub struct ProxyPool {
   pub dynamic_rotating: bool,
   #[serde(default)]
   pub updated_at_ms: u64,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub node_stats: BTreeMap<String, ProxyNodeStat>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

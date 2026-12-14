@@ -20,6 +20,8 @@
     "allow-rotate-account-proxy-session",
     "allow-delete-proxy-pool",
     "allow-test-proxy-pool",
+    "allow-probe-pool-node-quality",
+    "allow-record-pool-node-stats",
     "allow-copy-account-cookie",
     "allow-import-account-cookies",
     "allow-start-cue-browser-login",
