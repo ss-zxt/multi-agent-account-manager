@@ -17,6 +17,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 #[cfg(desktop)]
+use std::future::Future;
+#[cfg(desktop)]
+use std::pin::Pin;
+#[cfg(desktop)]
 use std::time::Duration;
 #[cfg(desktop)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -121,8 +125,24 @@ impl WebConsoleRuntime {
 
   /// 按新配置启停服务（改开关/端口/令牌即时生效）。返回最终生效配置
   /// （令牌为空时生成），调用方负责持久化。
+  ///
+  /// 必须返回装箱 future 而非 async fn：本函数 spawn 的 accept 循环会
+  /// spawn handle_http，后者经 web_invoke_dispatch 的 update_web_console
+  /// 臂又回到本函数，async fn 的 opaque 类型成环（E0391）。装箱擦除
+  /// 类型断环，调用方 await 不变。
   #[cfg(desktop)]
-  pub async fn sync_with_config(
+  pub fn sync_with_config(
+    self: &Arc<Self>,
+    app: tauri::AppHandle,
+    mgr: Arc<SessionManager>,
+    next_cfg: WebConsoleConfig,
+  ) -> Pin<Box<dyn Future<Output = WebConsoleConfig> + Send>> {
+    let this = Arc::clone(self);
+    Box::pin(async move { this.sync_with_config_inner(app, mgr, next_cfg).await })
+  }
+
+  #[cfg(desktop)]
+  async fn sync_with_config_inner(
     self: &Arc<Self>,
     app: tauri::AppHandle,
     mgr: Arc<SessionManager>,
