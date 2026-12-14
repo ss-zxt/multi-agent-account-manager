@@ -307,6 +307,8 @@ export interface AliasmodeStatus {
   message: string;
   installed: boolean;
   installPath: string | null;
+  resolvedApiBase: string | null;
+  apiBaseAutoDiscovered: boolean;
 }
 
 export interface AliasmodeInstallResult {

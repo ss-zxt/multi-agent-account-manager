@@ -19,6 +19,11 @@ pub struct AliasmodeStatus {
   /// 本机是否装了 AliasMode（探测安装位置），未连接时前端据此区分「启动」/「下载安装」。
   pub installed: bool,
   pub install_path: Option<String>,
+  /// 实际连通的接口地址（连接成功时有值）。配置端口被占、AliasMode 自动换端口时
+  /// 与配置地址不同，前端据此提示并可一键保存为接口地址。
+  pub resolved_api_base: Option<String>,
+  /// 实际地址是否来自运行时描述文件自动发现（而非用户配置）。
+  pub api_base_auto_discovered: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,6 +130,195 @@ async fn call(_api_base: &str, _path: &str, _query: &[(&str, &str)]) -> Result<s
   Err("AliasMode 环境后端仅支持桌面端".to_string())
 }
 
+/// 是否连接类失败（连不上 / 超时 / 对面不是 AliasMode 接口）。
+/// 这类失败才触发端口自动发现；业务错误（环境不存在等）不触发。
+fn is_connection_failure(err: &str) -> bool {
+  err == NOT_CONNECTED_HINT
+    || err.starts_with("连接 AliasMode 失败")
+    || err.starts_with("AliasMode 返回了无法识别的内容")
+}
+
+/// 解析 AliasMode 运行时描述文件（agent-runtime.json）取 port。纯函数，便于测试。
+/// 端口缺失 / 非法（0、>65535、非数字）返回 None。
+fn parse_runtime_descriptor_port(text: &str) -> Option<u16> {
+  let value: serde_json::Value = serde_json::from_str(text).ok()?;
+  let raw = value.get("port")?;
+  let port = match raw {
+    serde_json::Value::Number(n) => n.as_u64()?,
+    serde_json::Value::String(s) => s.trim().parse::<u64>().ok()?,
+    _ => return None,
+  };
+  if (1..=65535).contains(&port) {
+    Some(port as u16)
+  } else {
+    None
+  }
+}
+
+/// 运行时描述文件候选路径（AliasMode 数据目录下）。
+/// Windows 数据目录实证为 %APPDATA%\com.aliasmode.desktop\（日志在其 logs 子目录）。
+#[cfg(desktop)]
+fn runtime_descriptor_candidate_paths() -> Vec<std::path::PathBuf> {
+  let mut out: Vec<std::path::PathBuf> = Vec::new();
+  #[cfg(windows)]
+  {
+    for key in ["APPDATA", "LOCALAPPDATA"] {
+      if let Ok(dir) = std::env::var(key) {
+        out.push(
+          std::path::Path::new(&dir)
+            .join("com.aliasmode.desktop")
+            .join("agent-runtime.json"),
+        );
+      }
+    }
+  }
+  #[cfg(target_os = "macos")]
+  {
+    if let Ok(home) = std::env::var("HOME") {
+      out.push(
+        std::path::Path::new(&home)
+          .join("Library")
+          .join("Application Support")
+          .join("com.aliasmode.desktop")
+          .join("agent-runtime.json"),
+      );
+    }
+  }
+  #[cfg(all(unix, not(target_os = "macos")))]
+  {
+    if let Ok(home) = std::env::var("HOME") {
+      out.push(
+        std::path::Path::new(&home)
+          .join(".config")
+          .join("com.aliasmode.desktop")
+          .join("agent-runtime.json"),
+      );
+    }
+  }
+  out
+}
+
+#[cfg(not(desktop))]
+fn runtime_descriptor_candidate_paths() -> Vec<std::path::PathBuf> {
+  Vec::new()
+}
+
+/// 从描述文件收集候选端口（去重、保序）。文件可能过期，最终以探活为准。
+fn descriptor_candidate_ports() -> Vec<u16> {
+  let mut ports: Vec<u16> = Vec::new();
+  for path in runtime_descriptor_candidate_paths() {
+    if let Ok(text) = std::fs::read_to_string(&path) {
+      if let Some(port) = parse_runtime_descriptor_port(&text) {
+        if !ports.contains(&port) {
+          ports.push(port);
+        }
+      }
+    }
+  }
+  ports
+}
+
+/// 进程内缓存的自动发现结果：(配置地址, 实际地址)。
+/// 配置地址连不上而发现地址可用时，后续 list/open/close 直接用发现地址，
+/// 不静默改写用户保存的配置（前端可一键保存）。进程重启后重新发现。
+fn discovered_cache() -> &'static std::sync::Mutex<Option<(String, String)>> {
+  static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, String)>>> =
+    std::sync::OnceLock::new();
+  CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn cached_resolved_base(configured: &str) -> Option<String> {
+  let guard = discovered_cache()
+    .lock()
+    .unwrap_or_else(|err| err.into_inner());
+  match guard.as_ref() {
+    Some((cfg, resolved)) if cfg == configured && resolved != configured => {
+      Some(resolved.clone())
+    }
+    _ => None,
+  }
+}
+
+fn cache_resolved_base(configured: &str, resolved: &str) {
+  let mut guard = discovered_cache()
+    .lock()
+    .unwrap_or_else(|err| err.into_inner());
+  *guard = if resolved == configured {
+    None
+  } else {
+    Some((configured.to_string(), resolved.to_string()))
+  };
+}
+
+fn clear_resolved_cache(configured: &str) {
+  let mut guard = discovered_cache()
+    .lock()
+    .unwrap_or_else(|err| err.into_inner());
+  if guard.as_ref().is_some_and(|(cfg, _)| cfg == configured) {
+    *guard = None;
+  }
+}
+
+/// 探活一个候选地址的 /api/v1/status。
+async fn probe_api_base(api_base: &str) -> bool {
+  call(api_base, "/api/v1/status", &[]).await.is_ok()
+}
+
+/// 端口自动发现：读描述文件拿候选端口，逐个探活，返回第一个通的地址。
+/// 与配置地址相同、或探不通（描述文件过期）则跳过。
+async fn discover_api_base(configured: &str) -> Option<String> {
+  for port in descriptor_candidate_ports() {
+    let candidate = format!("http://127.0.0.1:{port}");
+    if candidate == configured {
+      continue;
+    }
+    if probe_api_base(&candidate).await {
+      cache_resolved_base(configured, &candidate);
+      return Some(candidate);
+    }
+  }
+  None
+}
+
+/// 带端口自动发现的请求：候选顺序 = 缓存的发现地址 → 配置地址 → 描述文件新发现。
+/// 只有连接类失败才换下一个候选；业务错误直接返回。
+/// 首次发现仍以配置地址失败为前提（缓存只来自之前的成功发现）。
+async fn call_with_discovery(
+  api_base: &str,
+  path: &str,
+  query: &[(&str, &str)],
+) -> Result<serde_json::Value, String> {
+  let configured = normalize_api_base(api_base)?;
+  let mut candidates: Vec<String> = Vec::new();
+  if let Some(cached) = cached_resolved_base(&configured) {
+    candidates.push(cached);
+  }
+  candidates.push(configured.clone());
+  let mut last_err: Option<String> = None;
+  for candidate in &candidates {
+    match call(candidate, path, query).await {
+      Ok(data) => {
+        cache_resolved_base(&configured, candidate);
+        return Ok(data);
+      }
+      Err(err) => {
+        if !is_connection_failure(&err) {
+          return Err(err);
+        }
+        last_err = Some(err);
+      }
+    }
+  }
+  // 配置与缓存都连不上：读描述文件找 AliasMode 实际落的端口。
+  if let Some(discovered) = discover_api_base(&configured).await {
+    if !candidates.contains(&discovered) {
+      return call(&discovered, path, query).await;
+    }
+  }
+  clear_resolved_cache(&configured);
+  Err(last_err.unwrap_or_else(|| NOT_CONNECTED_HINT.to_string()))
+}
+
 fn parse_profiles(data: &serde_json::Value) -> Vec<AliasmodeProfile> {
   let mut profiles = Vec::new();
   if let Some(list) = data.get("list").and_then(|v| v.as_array()) {
@@ -169,46 +363,85 @@ fn parse_profiles(data: &serde_json::Value) -> Vec<AliasmodeProfile> {
 }
 
 /// 连接状态：先探活，再数环境个数。未连接不报错，返回 connected=false + 提示。
+/// 配置地址连不上时自动发现 AliasMode 实际端口（描述文件），
+/// 实际地址带回 resolved_api_base，前端提示可保存。
 pub async fn status(api_base: &str) -> AliasmodeStatus {
   let install_path = detect_install_path();
   let installed = install_path.is_some();
   let install_path = install_path.map(|p| p.to_string_lossy().into_owned());
-  if let Err(err) = normalize_api_base(api_base) {
-    return AliasmodeStatus {
-      connected: false,
-      profile_count: 0,
-      message: err,
-      installed,
-      install_path,
-    };
+  let configured = match normalize_api_base(api_base) {
+    Ok(base) => base,
+    Err(err) => {
+      return AliasmodeStatus {
+        connected: false,
+        profile_count: 0,
+        message: err,
+        installed,
+        install_path,
+        resolved_api_base: None,
+        api_base_auto_discovered: false,
+      };
+    }
+  };
+  // 候选顺序与 call_with_discovery 一致：缓存发现地址 → 配置地址 → 描述文件新发现。
+  let mut candidates: Vec<String> = Vec::new();
+  if let Some(cached) = cached_resolved_base(&configured) {
+    candidates.push(cached);
   }
-  match call(api_base, "/api/v1/status", &[]).await {
-    Ok(_) => {
-      let count = match call(api_base, "/api/v1/user/list", &[("page_size", "100")]).await {
+  candidates.push(configured.clone());
+  let mut last_err: Option<String> = None;
+  let mut resolved: Option<String> = None;
+  for candidate in &candidates {
+    match call(candidate, "/api/v1/status", &[]).await {
+      Ok(_) => {
+        resolved = Some(candidate.clone());
+        break;
+      }
+      Err(err) => last_err = Some(err),
+    }
+  }
+  if resolved.is_none() {
+    if let Some(discovered) = discover_api_base(&configured).await {
+      resolved = Some(discovered);
+    }
+  }
+  match resolved {
+    Some(base) => {
+      cache_resolved_base(&configured, &base);
+      let count = match call(&base, "/api/v1/user/list", &[("page_size", "100")]).await {
         Ok(data) => parse_profiles(&data).len(),
         Err(_) => 0,
       };
+      let auto_discovered = base != configured;
       AliasmodeStatus {
         connected: true,
         profile_count: count,
         message: format!("已连接 · {count} 个环境"),
         installed,
         install_path,
+        resolved_api_base: Some(base),
+        api_base_auto_discovered: auto_discovered,
       }
     }
-    Err(err) => AliasmodeStatus {
-      connected: false,
-      profile_count: 0,
-      message: if installed { err } else { NOT_INSTALLED_HINT.to_string() },
-      installed,
-      install_path,
-    },
+    None => {
+      clear_resolved_cache(&configured);
+      let err = last_err.unwrap_or_else(|| NOT_CONNECTED_HINT.to_string());
+      AliasmodeStatus {
+        connected: false,
+        profile_count: 0,
+        message: if installed { err } else { NOT_INSTALLED_HINT.to_string() },
+        installed,
+        install_path,
+        resolved_api_base: None,
+        api_base_auto_discovered: false,
+      }
+    }
   }
 }
 
 /// 列出全部环境，并逐个查询运行状态（本机接口，顺序查询即可）。
 pub async fn list_profiles(api_base: &str) -> Result<Vec<AliasmodeProfile>, String> {
-  let data = call(api_base, "/api/v1/user/list", &[("page_size", "100")]).await?;
+  let data = call_with_discovery(api_base, "/api/v1/user/list", &[("page_size", "100")]).await?;
   let mut profiles = parse_profiles(&data);
   for profile in &mut profiles {
     profile.active = is_active(api_base, &profile.user_id).await.unwrap_or(false);
@@ -222,7 +455,7 @@ pub async fn start_profile(api_base: &str, user_id: &str) -> Result<(), String> 
   if id.is_empty() {
     return Err("尚未绑定 AliasMode 环境".to_string());
   }
-  call(api_base, "/api/v1/browser/start", &[("user_id", id)]).await?;
+  call_with_discovery(api_base, "/api/v1/browser/start", &[("user_id", id)]).await?;
   Ok(())
 }
 
@@ -232,7 +465,7 @@ pub async fn stop_profile(api_base: &str, user_id: &str) -> Result<(), String> {
   if id.is_empty() {
     return Err("尚未绑定 AliasMode 环境".to_string());
   }
-  call(api_base, "/api/v1/browser/stop", &[("user_id", id)]).await?;
+  call_with_discovery(api_base, "/api/v1/browser/stop", &[("user_id", id)]).await?;
   Ok(())
 }
 
@@ -242,7 +475,7 @@ pub async fn is_active(api_base: &str, user_id: &str) -> Result<bool, String> {
   if id.is_empty() {
     return Ok(false);
   }
-  let data = call(api_base, "/api/v1/browser/active", &[("user_id", id)]).await?;
+  let data = call_with_discovery(api_base, "/api/v1/browser/active", &[("user_id", id)]).await?;
   Ok(
     data
       .get("status")
@@ -495,7 +728,8 @@ pub async fn ensure_running(api_base: &str) -> AliasmodeStatus {
     #[cfg(desktop)]
     tokio::time::sleep(Duration::from_millis(500)).await;
     // 轮询只探接口本身，别走 status() 全流程（安装探测/数环境都贵）。
-    if call(api_base, "/api/v1/status", &[]).await.is_ok() {
+    // 配置端口被占时 AliasMode 会落在别的端口：探不通就读描述文件发现。
+    if call_with_discovery(api_base, "/api/v1/status", &[]).await.is_ok() {
       return status(api_base).await;
     }
   }
@@ -720,6 +954,36 @@ mod tests {
       Some("AliasMode_0.1.0-beta.79_x64.dmg")
     );
     assert_eq!(pick_installer_asset(&names, "android", "aarch64"), None);
+  }
+
+  #[test]
+  fn runtime_descriptor_port_parse() {
+    // 正常：数字端口。
+    assert_eq!(
+      parse_runtime_descriptor_port(r#"{"port":50220,"readiness":"local"}"#),
+      Some(50220)
+    );
+    // 防御式：字符串端口也认。
+    assert_eq!(
+      parse_runtime_descriptor_port(r#"{"port":"50400"}"#),
+      Some(50400)
+    );
+    // 缺字段 / 非法端口 / 非 JSON 一律 None。
+    assert_eq!(parse_runtime_descriptor_port(r#"{"readiness":"local"}"#), None);
+    assert_eq!(parse_runtime_descriptor_port(r#"{"port":0}"#), None);
+    assert_eq!(parse_runtime_descriptor_port(r#"{"port":70000}"#), None);
+    assert_eq!(parse_runtime_descriptor_port(r#"{"port":-1}"#), None);
+    assert_eq!(parse_runtime_descriptor_port(r#"{"port":"abc"}"#), None);
+    assert_eq!(parse_runtime_descriptor_port("not json"), None);
+    assert_eq!(parse_runtime_descriptor_port(""), None);
+  }
+
+  #[test]
+  fn connection_failure_classification() {
+    assert!(is_connection_failure(NOT_CONNECTED_HINT));
+    assert!(is_connection_failure("AliasMode 返回了无法识别的内容，请确认接口地址指向 AliasMode"));
+    assert!(!is_connection_failure(PROFILE_GONE_HINT));
+    assert!(!is_connection_failure("AliasMode 返回错误：boom"));
   }
 
   #[test]

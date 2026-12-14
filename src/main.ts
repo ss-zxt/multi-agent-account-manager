@@ -6674,6 +6674,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("切走账号时关闭其 AliasMode 环境（关 = 保活，回来秒开）")}</span>
           <input id="modal-aliasmode-close-on-switch-checkbox" class="setting-checkbox" type="checkbox" ${modal.aliasmodeCloseOnSwitch ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
+        ${modal.aliasmodeStatus?.connected && modal.aliasmodeStatus.resolvedApiBase
+          ? `<div class="modal-hint">${tHtml("实际接口 {0}", escapeHtml(modal.aliasmodeStatus.resolvedApiBase))}${modal.aliasmodeStatus.apiBaseAutoDiscovered ? tHtml("（自动发现：配置的端口连不上，AliasMode 实际落在该端口）") : ""}</div>
+             ${modal.aliasmodeStatus.apiBaseAutoDiscovered && modal.aliasmodeStatus.resolvedApiBase !== modal.aliasmodeApiBase.trim().replace(/\/$/, "") ? `<div class="mcp-btn-row"><button id="modal-aliasmode-save-discovered-btn" class="btn mini-test-btn" type="button" ${saving || modal.aliasmodeChecking ? "disabled" : ""}>${tHtml("保存为接口地址")}</button></div>` : ""}`
+          : ""}
         ${modal.aliasmodeStatus?.connected
           ? `<div class="modal-hint">${tHtml("AliasMode 已连接（本地模式无需登录账号）。在 AliasMode 里新建环境后，账号设置里刷新环境列表即可绑定。")}</div>`
           : modal.aliasmodeStatus?.installed
@@ -18516,7 +18520,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal === currentModal) currentModal.aliasmodeStatus = st;
     } catch (err) {
       if (modal === currentModal) {
-        currentModal.aliasmodeStatus = { connected: false, profileCount: 0, message: String(err), installed: false, installPath: null };
+        currentModal.aliasmodeStatus = { connected: false, profileCount: 0, message: String(err), installed: false, installPath: null, resolvedApiBase: null, apiBaseAutoDiscovered: false };
       }
     } finally {
       currentModal.aliasmodeChecking = false;
@@ -18531,6 +18535,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     try {
       const st = await invoke<AliasmodeStatus>("aliasmode_ensure_running");
       if (modal === currentModal) currentModal.aliasmodeStatus = st;
+    } catch (err) {
+      if (modal === currentModal) currentModal.aliasmodeInstallMessage = String(err);
+    } finally {
+      currentModal.aliasmodeChecking = false;
+      if (modal === currentModal) render();
+    }
+  });
+  document.querySelector("#modal-aliasmode-save-discovered-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.saving || modal.aliasmodeChecking) return;
+    const resolved = modal.aliasmodeStatus?.resolvedApiBase;
+    if (!resolved) return;
+    const currentModal = modal;
+    currentModal.aliasmodeChecking = true;
+    render();
+    try {
+      await callCommand("aliasmode_update_settings", {
+        enabled: currentModal.aliasmodeEnabled,
+        apiBase: resolved,
+        closeOnSwitch: currentModal.aliasmodeCloseOnSwitch,
+      });
+      if (modal === currentModal) {
+        currentModal.aliasmodeApiBase = resolved;
+        const st = await invoke<AliasmodeStatus>("aliasmode_status");
+        if (modal === currentModal) currentModal.aliasmodeStatus = st;
+      }
     } catch (err) {
       if (modal === currentModal) currentModal.aliasmodeInstallMessage = String(err);
     } finally {
