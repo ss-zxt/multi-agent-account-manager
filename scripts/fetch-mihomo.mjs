@@ -1,22 +1,43 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  copyFileSync,
+} from "node:fs";
 import { execFileSync } from "node:child_process";
+import { gunzipSync } from "node:zlib";
 import { join, resolve } from "node:path";
 
 // mihomo (MetaCubeX) GPL-3.0，见仓库根 NOTICE-mihomo.md
 const MIHOMO_VERSION = "v1.19.35";
+// 官方 release 资产：Windows 是 .zip，macOS/Linux 是单二进制 .gz
 const TARGET_ASSETS = {
   "aarch64-apple-darwin": {
-    archive: `mihomo-darwin-arm64-${MIHOMO_VERSION}.zip`,
+    archive: `mihomo-darwin-arm64-${MIHOMO_VERSION}.gz`,
     outName: "mihomo-aarch64-apple-darwin",
+    isZip: false,
   },
   "x86_64-apple-darwin": {
-    archive: `mihomo-darwin-amd64-${MIHOMO_VERSION}.zip`,
+    archive: `mihomo-darwin-amd64-${MIHOMO_VERSION}.gz`,
     outName: "mihomo-x86_64-apple-darwin",
+    isZip: false,
   },
   "x86_64-pc-windows-msvc": {
     // compatible 版兼容面更广（不要求新指令集）
     archive: `mihomo-windows-amd64-compatible-${MIHOMO_VERSION}.zip`,
     outName: "mihomo-x86_64-pc-windows-msvc.exe",
+    isZip: true,
+  },
+  "aarch64-pc-windows-msvc": {
+    archive: `mihomo-windows-arm64-${MIHOMO_VERSION}.zip`,
+    outName: "mihomo-aarch64-pc-windows-msvc.exe",
+    isZip: true,
   },
 };
 
@@ -25,7 +46,7 @@ function defaultHostTargets() {
     return process.arch === "arm64" ? ["aarch64-apple-darwin"] : ["x86_64-apple-darwin"];
   }
   if (process.platform === "win32") {
-    return ["x86_64-pc-windows-msvc"];
+    return [process.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc"];
   }
   return [];
 }
@@ -65,8 +86,14 @@ async function fetchBinaryForTarget(target, binDir) {
     throw new Error(`Unsupported mihomo target triple: ${target}`);
   }
   const destPath = join(binDir, spec.outName);
-  if (existsSync(destPath) && statSync(destPath).size > 1024 * 1024) {
-    console.log(`[mihomo] already present: ${destPath}`);
+  const stampPath = join(binDir, `.mihomo-version-${target}`);
+  const stampedVersion = existsSync(stampPath) ? readFileSync(stampPath, "utf8").trim() : "";
+  if (
+    existsSync(destPath) &&
+    statSync(destPath).size > 1024 * 1024 &&
+    stampedVersion === MIHOMO_VERSION
+  ) {
+    console.log(`[mihomo] already present (${MIHOMO_VERSION}): ${destPath}`);
     return;
   }
 
@@ -81,41 +108,48 @@ async function fetchBinaryForTarget(target, binDir) {
   rmSync(tmpDir, { recursive: true, force: true });
   mkdirSync(tmpDir, { recursive: true });
 
-  const archivePath = join(tmpDir, spec.archive);
-  const { writeFileSync, copyFileSync } = await import("node:fs");
-  writeFileSync(archivePath, bytes);
-
   try {
-    if (process.platform === "win32") {
-      try {
-        execFileSync("tar", ["-xf", archivePath, "-C", tmpDir], { stdio: "inherit" });
-      } catch {
-        execFileSync(
-          "powershell",
-          [
-            "-NoProfile",
-            "-Command",
-            `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath.replaceAll("'", "''")}', '${tmpDir.replaceAll("'", "''")}')`,
-          ],
-          { stdio: "inherit" }
-        );
+    const stagingPath = `${destPath}.tmp-${process.pid}`;
+    if (spec.isZip) {
+      const archivePath = join(tmpDir, spec.archive);
+      writeFileSync(archivePath, bytes);
+      if (process.platform === "win32") {
+        try {
+          execFileSync("tar", ["-xf", archivePath, "-C", tmpDir], { stdio: "inherit" });
+        } catch {
+          execFileSync(
+            "powershell",
+            [
+              "-NoProfile",
+              "-Command",
+              `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath.replaceAll("'", "''")}', '${tmpDir.replaceAll("'", "''")}')`,
+            ],
+            { stdio: "inherit" }
+          );
+        }
+      } else {
+        execFileSync("unzip", ["-oq", archivePath, "-d", tmpDir], { stdio: "inherit" });
       }
+      const extracted = findExtractedBinary(tmpDir);
+      if (!extracted) {
+        throw new Error(`mihomo binary not found in archive: ${spec.archive}`);
+      }
+      copyFileSync(extracted, stagingPath);
     } else {
-      execFileSync("unzip", ["-oq", archivePath, "-d", tmpDir], { stdio: "inherit" });
+      // .gz 是单个二进制的 gzip 压缩，直接解压
+      writeFileSync(stagingPath, gunzipSync(bytes));
     }
-    const extracted = findExtractedBinary(tmpDir);
-    if (!extracted) {
-      throw new Error(`mihomo binary not found in archive: ${spec.archive}`);
-    }
-    copyFileSync(extracted, destPath);
     if (process.platform !== "win32") {
-      chmodSync(destPath, 0o755);
+      chmodSync(stagingPath, 0o755);
     }
-    const size = statSync(destPath).size;
+    const size = statSync(stagingPath).size;
     if (size <= 1024 * 1024) {
+      rmSync(stagingPath, { force: true });
       throw new Error(`mihomo binary suspiciously small: ${size} bytes`);
     }
-    console.log(`[mihomo] ready: ${destPath} (${size} bytes)`);
+    renameSync(stagingPath, destPath);
+    writeFileSync(stampPath, `${MIHOMO_VERSION}\n`, "utf8");
+    console.log(`[mihomo] ready (${MIHOMO_VERSION}): ${destPath} (${size} bytes)`);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -135,13 +169,25 @@ async function main() {
   if (process.platform === "darwin") {
     const arm64Bin = join(binDir, "mihomo-aarch64-apple-darwin");
     const x64Bin = join(binDir, "mihomo-x86_64-apple-darwin");
+    const arm64Stamp = join(binDir, ".mihomo-version-aarch64-apple-darwin");
+    const x64Stamp = join(binDir, ".mihomo-version-x86_64-apple-darwin");
     const universalBin = join(binDir, "mihomo-universal-apple-darwin");
-    if (existsSync(arm64Bin) && existsSync(x64Bin)) {
-      execFileSync("lipo", ["-create", "-output", universalBin, arm64Bin, x64Bin], {
+    const arm64Ready =
+      existsSync(arm64Bin) &&
+      existsSync(arm64Stamp) &&
+      readFileSync(arm64Stamp, "utf8").trim() === MIHOMO_VERSION;
+    const x64Ready =
+      existsSync(x64Bin) &&
+      existsSync(x64Stamp) &&
+      readFileSync(x64Stamp, "utf8").trim() === MIHOMO_VERSION;
+    if (arm64Ready && x64Ready) {
+      const universalTmp = `${universalBin}.tmp-${process.pid}`;
+      execFileSync("lipo", ["-create", "-output", universalTmp, arm64Bin, x64Bin], {
         stdio: "inherit",
       });
-      chmodSync(universalBin, 0o755);
-      console.log(`[mihomo] ready: ${universalBin}`);
+      chmodSync(universalTmp, 0o755);
+      renameSync(universalTmp, universalBin);
+      console.log(`[mihomo] ready (${MIHOMO_VERSION}): ${universalBin}`);
     }
   }
 }

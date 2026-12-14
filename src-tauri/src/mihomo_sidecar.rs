@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 use url::Url;
 
-const MAX_PARSED_NODES: usize = 200;
+const MAX_PARSED_NODES: usize = 500;
 const MAX_ACTIVE_NODES_PER_POOL: usize = 40;
 
 fn stable_node_id(protocol: &str, server: &str, port: u16, name: &str) -> String {
@@ -62,10 +62,6 @@ fn percent_decode_bytes(bytes: &[u8]) -> String {
           continue;
         }
       }
-    } else if bytes[i] == b'+' {
-      out.push(b' ');
-      i += 1;
-      continue;
     }
     out.push(bytes[i]);
     i += 1;
@@ -139,13 +135,17 @@ fn build_tls_object(
   if !alpn.is_empty() {
     tls.insert("alpn".to_string(), json!(alpn));
   }
-  if let Some(fp) = fingerprint.filter(|s| !s.is_empty()) {
+  let reality_pk = reality_pk.filter(|s| !s.is_empty());
+  let effective_fp = fingerprint
+    .filter(|s| !s.is_empty())
+    .or_else(|| reality_pk.as_ref().map(|_| "chrome".to_string()));
+  if let Some(fp) = effective_fp {
     tls.insert(
       "utls".to_string(),
       json!({ "enabled": true, "fingerprint": fp }),
     );
   }
-  if let Some(pk) = reality_pk.filter(|s| !s.is_empty()) {
+  if let Some(pk) = reality_pk {
     let mut reality = serde_json::Map::new();
     reality.insert("enabled".to_string(), json!(true));
     reality.insert("public_key".to_string(), json!(pk));
@@ -155,6 +155,281 @@ fn build_tls_object(
     tls.insert("reality".to_string(), Value::Object(reality));
   }
   Some(Value::Object(tls))
+}
+
+fn normalize_vless_flow(raw: &str) -> Option<&'static str> {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => Some("xtls-rprx-vision"),
+    _ => None,
+  }
+}
+
+fn normalize_vmess_security(raw: &str) -> String {
+  let low = raw.trim().to_ascii_lowercase();
+  match low.as_str() {
+    "auto" | "none" | "zero" | "aes-128-gcm" | "chacha20-poly1305" | "aes-128-cfb" | "legacy" => {
+      low
+    }
+    _ => "auto".to_string(),
+  }
+}
+
+fn normalize_tuic_congestion_control(raw: &str) -> &'static str {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "cubic" => "cubic",
+    "new_reno" | "new-reno" | "newreno" => "new_reno",
+    _ => "bbr",
+  }
+}
+
+fn build_hy2_obfs(obfs_type: Option<&str>, obfs_pw: Option<&str>) -> Option<Value> {
+  let kind = obfs_type?.trim().to_ascii_lowercase();
+  if kind != "salamander" {
+    return None;
+  }
+  let pw = obfs_pw?.trim();
+  if pw.is_empty() {
+    return None;
+  }
+  Some(json!({ "type": "salamander", "password": pw }))
+}
+
+/// trojan/hy2/anytls URI 密码可能写成 user:pass@host，整段都是密码。
+fn extract_uri_password(parsed: &Url) -> String {
+  let user = percent_decode(parsed.username());
+  match parsed.password() {
+    Some(pass) => {
+      let pass_dec = percent_decode(pass);
+      if user.is_empty() {
+        pass_dec
+      } else {
+        format!("{user}:{pass_dec}")
+      }
+    }
+    None => user,
+  }
+}
+
+/// sing-box outbound 清洗（移动端 sing-box 库与旧格式节点用；clash 对象不要走这里，
+/// clash 的 hy2 obfs 是字符串、anytls 无 tls 对象，语义不同）。
+#[cfg_attr(not(any(mobile, test)), allow(dead_code))]
+pub(crate) fn sanitize_singbox_outbound(ob: &mut serde_json::Map<String, Value>) {
+  ob.remove("detour");
+  ob.remove("bind_interface");
+  ob.remove("routing_mark");
+
+  let kind = ob
+    .get("type")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_ascii_lowercase();
+
+  match kind.as_str() {
+    "vless" => {
+      let fixed_flow = ob
+        .get("flow")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_vless_flow);
+      match fixed_flow {
+        Some(fl) => {
+          ob.insert("flow".to_string(), json!(fl));
+        }
+        None => {
+          ob.remove("flow");
+        }
+      }
+      if let Some(tls) = ob.get_mut("tls").and_then(|v| v.as_object_mut()) {
+        let has_reality = tls
+          .get("reality")
+          .and_then(|r| r.get("enabled"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false);
+        if has_reality {
+          let has_utls = tls
+            .get("utls")
+            .and_then(|u| u.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+          if !has_utls {
+            tls.insert(
+              "utls".to_string(),
+              json!({ "enabled": true, "fingerprint": "chrome" }),
+            );
+          }
+        }
+      }
+    }
+    "hysteria2" => {
+      let valid_obfs = ob.get("obfs").and_then(|v| v.as_object()).and_then(|o| {
+        let t = o.get("type").and_then(|v| v.as_str());
+        let p = o.get("password").and_then(|v| v.as_str());
+        build_hy2_obfs(t, p)
+      });
+      match valid_obfs {
+        Some(v) => {
+          ob.insert("obfs".to_string(), v);
+        }
+        None => {
+          ob.remove("obfs");
+        }
+      }
+    }
+    "tuic" => {
+      if let Some(cc) = ob.get("congestion_control").and_then(|v| v.as_str()) {
+        let norm = normalize_tuic_congestion_control(cc);
+        ob.insert("congestion_control".to_string(), json!(norm));
+      }
+    }
+    "vmess" => {
+      if let Some(sec) = ob.get("security").and_then(|v| v.as_str()) {
+        let norm = normalize_vmess_security(sec);
+        ob.insert("security".to_string(), json!(norm));
+      }
+    }
+    "anytls" => {
+      let needs_tls = !ob
+        .get("tls")
+        .and_then(|t| t.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      if needs_tls {
+        let server = ob
+          .get("server")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        let mut tls = ob
+          .get("tls")
+          .and_then(|t| t.as_object())
+          .cloned()
+          .unwrap_or_default();
+        tls.insert("enabled".to_string(), json!(true));
+        if !server.is_empty() && !tls.contains_key("server_name") {
+          tls.insert("server_name".to_string(), json!(server));
+        }
+        ob.insert("tls".to_string(), Value::Object(tls));
+      }
+    }
+    _ => {}
+  }
+}
+
+/// clash ss plugin 名 -> sing-box plugin 名。
+fn normalize_ss_plugin_name(raw: &str) -> Option<String> {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "obfs" | "simple-obfs" | "obfs-local" => Some("obfs-local".to_string()),
+    "v2ray-plugin" => Some("v2ray-plugin".to_string()),
+    _ => None,
+  }
+}
+
+/// sing-box/SIP003 ss plugin 名 -> clash plugin 名。
+fn normalize_clash_ss_plugin_name(raw: &str) -> Option<String> {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "obfs" | "simple-obfs" | "obfs-local" => Some("obfs".to_string()),
+    "v2ray-plugin" => Some("v2ray-plugin".to_string()),
+    _ => None,
+  }
+}
+
+/// SIP003 plugin_opts 字符串（obfs=http;obfs-host=x）-> clash plugin-opts 对象。
+fn parse_sip003_plugin_opts(clash_plugin: &str, opts_str: &str) -> Option<Value> {
+  let mut opts = serde_json::Map::new();
+  for part in opts_str.split(';') {
+    let part = part.trim();
+    if part.is_empty() {
+      continue;
+    }
+    match part.split_once('=') {
+      Some((k, v)) => {
+        let key = match (clash_plugin, k.trim()) {
+          ("obfs", "obfs") => "mode",
+          ("obfs", "obfs-host") => "host",
+          (_, other) => other,
+        };
+        if key == "mux" {
+          if let Ok(n) = v.trim().parse::<u64>() {
+            opts.insert(key.to_string(), json!(n));
+            continue;
+          }
+        }
+        opts.insert(key.to_string(), json!(v.trim()));
+      }
+      None => {
+        // tls / skip-cert-verify 等布尔开关
+        opts.insert(part.to_string(), json!(true));
+      }
+    }
+  }
+  if opts.is_empty() {
+    None
+  } else {
+    Some(Value::Object(opts))
+  }
+}
+
+fn format_clash_ss_plugin_opts(plugin: &str, opts_val: &Value) -> Option<String> {
+  if let Some(s) = val_as_str(opts_val) {
+    return Some(s);
+  }
+  let map = opts_val.as_object()?;
+  let mut parts: Vec<String> = Vec::new();
+  if plugin == "obfs-local" {
+    if let Some(mode) = map.get("mode").or_else(|| map.get("obfs")).and_then(val_as_str) {
+      parts.push(format!("obfs={mode}"));
+    }
+    if let Some(host) = map.get("host").or_else(|| map.get("obfs-host")).and_then(val_as_str) {
+      parts.push(format!("obfs-host={host}"));
+    }
+    if let Some(uri) = map
+      .get("uri")
+      .or_else(|| map.get("path"))
+      .or_else(|| map.get("obfs-uri"))
+      .and_then(val_as_str)
+    {
+      parts.push(format!("obfs-uri={uri}"));
+    }
+  } else if plugin == "v2ray-plugin" {
+    if let Some(mode) = map.get("mode").and_then(val_as_str) {
+      parts.push(format!("mode={mode}"));
+    }
+    if map.get("tls").and_then(val_as_bool).unwrap_or(false) {
+      parts.push("tls".to_string());
+    }
+    if let Some(host) = map.get("host").and_then(val_as_str) {
+      parts.push(format!("host={host}"));
+    }
+    if let Some(path) = map.get("path").and_then(val_as_str) {
+      parts.push(format!("path={path}"));
+    }
+    if let Some(mux) = map.get("mux").and_then(val_as_bool) {
+      if !mux {
+        parts.push("mux=0".to_string());
+      }
+    }
+    if map
+      .get("skip-cert-verify")
+      .and_then(val_as_bool)
+      .unwrap_or(false)
+    {
+      parts.push("skip-cert-verify".to_string());
+    }
+  } else {
+    for (k, v) in map {
+      if let Some(b) = v.as_bool() {
+        if b {
+          parts.push(k.clone());
+        }
+      } else if let Some(s) = val_as_str(v) {
+        parts.push(format!("{k}={s}"));
+      }
+    }
+  }
+  if parts.is_empty() {
+    None
+  } else {
+    Some(parts.join(";"))
+  }
 }
 
 fn build_transport_object(
@@ -200,6 +475,20 @@ fn build_transport_object(
         if !hosts.is_empty() {
           obj.insert("host".to_string(), json!(hosts));
         }
+      }
+      Some(Value::Object(obj))
+    }
+    "httpupgrade" => {
+      let mut obj = serde_json::Map::new();
+      obj.insert("type".to_string(), json!("httpupgrade"));
+      if let Some(p) = path.filter(|s| !s.is_empty()) {
+        obj.insert("path".to_string(), json!(p));
+      }
+      if let Some(h) = host
+        .and_then(|raw| raw.split(',').next().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+      {
+        obj.insert("host".to_string(), json!(h));
       }
       Some(Value::Object(obj))
     }
@@ -282,7 +571,68 @@ fn clash_proxy_to_node(obj: &Value, name_prefix: Option<&str>) -> Option<Subscri
   let mut outbound = obj.clone();
   if let Some(map) = outbound.as_object_mut() {
     map.insert("name".to_string(), json!(name));
-    map.insert("type".to_string(), json!(raw_type));
+    map.insert("type".to_string(), json!(raw_type.clone()));
+    // 机场 YAML 里常见的非规范字段先归一，免得单个节点拖死 mihomo 启动。
+    match raw_type.as_str() {
+      "vless" => {
+        let flow = map.get("flow").and_then(val_as_str);
+        match flow.as_deref().and_then(normalize_vless_flow) {
+          Some(fl) => {
+            map.insert("flow".to_string(), json!(fl));
+          }
+          None => {
+            map.remove("flow");
+          }
+        }
+        let has_reality = map
+          .get("reality-opts")
+          .and_then(|r| r.get("public-key"))
+          .and_then(val_as_str)
+          .is_some();
+        if has_reality && map.get("client-fingerprint").and_then(val_as_str).is_none() {
+          map.insert("client-fingerprint".to_string(), json!("chrome"));
+        }
+      }
+      "vmess" => {
+        if let Some(cipher) = map.get("cipher").and_then(val_as_str) {
+          map.insert(
+            "cipher".to_string(),
+            json!(normalize_vmess_security(&cipher)),
+          );
+        }
+      }
+      "tuic" => {
+        let cc = map
+          .get("congestion-controller")
+          .or_else(|| map.get("congestion_control"))
+          .and_then(val_as_str);
+        if let Some(cc) = cc {
+          map.remove("congestion_control");
+          map.insert(
+            "congestion-controller".to_string(),
+            json!(normalize_tuic_congestion_control(&cc)),
+          );
+        }
+      }
+      "hysteria2" | "hy2" => {
+        let obfs_t = map.get("obfs").and_then(val_as_str);
+        let obfs_p = map.get("obfs-password").and_then(val_as_str);
+        if build_hy2_obfs(obfs_t.as_deref(), obfs_p.as_deref()).is_none() {
+          map.remove("obfs");
+          map.remove("obfs-password");
+        }
+      }
+      "ss" | "shadowsocks" => {
+        if let Some(plugin) = map
+          .get("plugin")
+          .and_then(val_as_str)
+          .and_then(|raw| normalize_clash_ss_plugin_name(&raw))
+        {
+          map.insert("plugin".to_string(), json!(plugin));
+        }
+      }
+      _ => {}
+    }
   } else {
     return None;
   }
@@ -479,6 +829,9 @@ fn singbox_outbound_to_clash(obj: &Value) -> Option<Value> {
       }
       if let Some(reality) = t.get("reality") {
         if let Some(pk) = reality.get("public_key").and_then(val_as_str) {
+          if !out.contains_key("client-fingerprint") {
+            out.insert("client-fingerprint".to_string(), json!("chrome"));
+          }
           let mut r = serde_json::Map::new();
           r.insert("public-key".to_string(), json!(pk));
           if let Some(sid) = reality.get("short_id").and_then(val_as_str) {
@@ -529,6 +882,17 @@ fn singbox_outbound_to_clash(obj: &Value) -> Option<Value> {
           }
           out.insert("h2-opts".to_string(), Value::Object(opts));
         }
+        Some("httpupgrade") => {
+          out.insert("network".to_string(), json!("httpupgrade"));
+          let mut opts = serde_json::Map::new();
+          if let Some(p) = tr.get("path").and_then(val_as_str) {
+            opts.insert("path".to_string(), json!(p));
+          }
+          if let Some(h) = tr.get("host").and_then(val_as_str) {
+            opts.insert("headers".to_string(), json!({ "Host": h }));
+          }
+          out.insert("ws-opts".to_string(), Value::Object(opts));
+        }
         _ => {}
       }
     }
@@ -541,11 +905,17 @@ fn singbox_outbound_to_clash(obj: &Value) -> Option<Value> {
         "password".to_string(),
         json!(obj.get("password").and_then(val_as_str)?),
       );
-      if let Some(plugin) = obj.get("plugin").and_then(val_as_str) {
-        out.insert("plugin".to_string(), json!(plugin));
-        if let Some(opts) = obj.get("plugin_opts").and_then(val_as_str) {
-          out.insert("plugin-opts".to_string(), json!({ "mode": opts }));
+      if let Some(plugin) = obj
+        .get("plugin")
+        .and_then(val_as_str)
+        .and_then(|raw| normalize_clash_ss_plugin_name(&raw))
+      {
+        if let Some(opts_str) = obj.get("plugin_opts").and_then(val_as_str) {
+          if let Some(opts) = parse_sip003_plugin_opts(&plugin, &opts_str) {
+            out.insert("plugin-opts".to_string(), opts);
+          }
         }
+        out.insert("plugin".to_string(), json!(plugin));
       }
     }
     "vmess" => {
@@ -560,6 +930,7 @@ fn singbox_outbound_to_clash(obj: &Value) -> Option<Value> {
         json!(obj
           .get("security")
           .and_then(val_as_str)
+          .map(|s| normalize_vmess_security(&s))
           .unwrap_or_else(|| "auto".to_string())),
       );
       apply_tls(&mut out);
@@ -568,7 +939,11 @@ fn singbox_outbound_to_clash(obj: &Value) -> Option<Value> {
     "vless" => {
       out.insert("type".to_string(), json!("vless"));
       out.insert("uuid".to_string(), json!(obj.get("uuid").and_then(val_as_str)?));
-      if let Some(flow) = obj.get("flow").and_then(val_as_str) {
+      if let Some(flow) = obj
+        .get("flow")
+        .and_then(val_as_str)
+        .and_then(|s| normalize_vless_flow(&s))
+      {
         out.insert("flow".to_string(), json!(flow));
       }
       apply_tls(&mut out);
@@ -590,11 +965,14 @@ fn singbox_outbound_to_clash(obj: &Value) -> Option<Value> {
         json!(obj.get("password").and_then(val_as_str)?),
       );
       if let Some(obfs) = obj.get("obfs") {
-        if let Some(t) = obfs.get("type").and_then(val_as_str) {
-          out.insert("obfs".to_string(), json!(t));
-        }
-        if let Some(pw) = obfs.get("password").and_then(val_as_str) {
-          out.insert("obfs-password".to_string(), json!(pw));
+        let obfs_t = obfs.get("type").and_then(val_as_str);
+        let obfs_p = obfs.get("password").and_then(val_as_str);
+        if build_hy2_obfs(obfs_t.as_deref(), obfs_p.as_deref()).is_some() {
+          out.insert("obfs".to_string(), json!("salamander"));
+          out.insert(
+            "obfs-password".to_string(),
+            json!(obfs_p.unwrap_or_default()),
+          );
         }
       }
       apply_tls(&mut out);
@@ -606,7 +984,10 @@ fn singbox_outbound_to_clash(obj: &Value) -> Option<Value> {
         out.insert("password".to_string(), json!(pw));
       }
       if let Some(cc) = obj.get("congestion_control").and_then(val_as_str) {
-        out.insert("congestion-controller".to_string(), json!(cc));
+        out.insert(
+          "congestion-controller".to_string(),
+          json!(normalize_tuic_congestion_control(&cc)),
+        );
       }
       apply_tls(&mut out);
     }
@@ -616,6 +997,24 @@ fn singbox_outbound_to_clash(obj: &Value) -> Option<Value> {
         "password".to_string(),
         json!(obj.get("password").and_then(val_as_str)?),
       );
+      for (sb_key, yaml_key) in [
+        ("idle_session_check_interval", "idle-session-check-interval"),
+        ("idle_session_timeout", "idle-session-timeout"),
+      ] {
+        // sing-box 是 "30s" 时长字符串，clash 是秒数
+        if let Some(v) = obj.get(sb_key) {
+          if let Some(n) = v.as_u64() {
+            out.insert(yaml_key.to_string(), json!(n));
+          } else if let Some(s) = val_as_str(v) {
+            if let Ok(n) = s.trim().trim_end_matches('s').parse::<u64>() {
+              out.insert(yaml_key.to_string(), json!(n));
+            }
+          }
+        }
+      }
+      if let Some(v) = obj.get("min_idle_session") {
+        out.insert("min-idle-session".to_string(), v.clone());
+      }
       apply_tls(&mut out);
     }
     "socks" | "socks5" => {
@@ -687,6 +1086,8 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
   let ws_opts = obj.get("ws-opts");
   let grpc_opts = obj.get("grpc-opts");
   let h2_opts = obj.get("h2-opts");
+  let http_opts = obj.get("http-opts");
+  let httpupgrade_opts = obj.get("httpupgrade-opts");
 
   let transport = match net.as_deref() {
     Some("ws") => {
@@ -704,13 +1105,36 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
       build_transport_object(Some("grpc"), None, None, sn)
     }
     Some("h2") | Some("http") => {
-      let path = h2_opts.and_then(|h| h.get("path")).and_then(val_as_str);
+      let first_str_or_arr = |v: &Value| -> Option<String> {
+        val_as_str(v).or_else(|| v.as_array().and_then(|arr| arr.first()).and_then(val_as_str))
+      };
+      let path = h2_opts
+        .and_then(|h| h.get("path"))
+        .and_then(first_str_or_arr)
+        .or_else(|| http_opts.and_then(|h| h.get("path")).and_then(first_str_or_arr));
       let host = h2_opts
         .and_then(|h| h.get("host"))
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(val_as_str);
+        .and_then(first_str_or_arr)
+        .or_else(|| {
+          http_opts
+            .and_then(|h| h.get("headers"))
+            .and_then(|hdr| hdr.get("Host").or_else(|| hdr.get("host")))
+            .and_then(first_str_or_arr)
+        });
       build_transport_object(Some("http"), path, host, None)
+    }
+    Some("httpupgrade") => {
+      let opts = httpupgrade_opts.or(ws_opts);
+      let path = opts.and_then(|o| o.get("path")).and_then(val_as_str);
+      let host = opts
+        .and_then(|o| {
+          o.get("host").or_else(|| {
+            o.get("headers")
+              .and_then(|h| h.get("Host").or_else(|| h.get("host")))
+          })
+        })
+        .and_then(val_as_str);
+      build_transport_object(Some("httpupgrade"), path, host, None)
     }
     _ => None,
   };
@@ -719,20 +1143,32 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
     "ss" | "shadowsocks" => {
       let method = obj.get("cipher").and_then(val_as_str)?;
       let password = obj.get("password").and_then(val_as_str)?;
-      let outbound = json!({
-        "type": "shadowsocks",
-        "server": server,
-        "server_port": port,
-        "method": method,
-        "password": password,
-      });
-      Some(make_node("ss", name, server, port, outbound))
+      let mut out = serde_json::Map::new();
+      out.insert("type".to_string(), json!("shadowsocks"));
+      out.insert("server".to_string(), json!(server));
+      out.insert("server_port".to_string(), json!(port));
+      out.insert("method".to_string(), json!(method));
+      out.insert("password".to_string(), json!(password));
+      if let Some(plugin_name) = obj
+        .get("plugin")
+        .and_then(val_as_str)
+        .and_then(|raw| normalize_ss_plugin_name(&raw))
+      {
+        if let Some(opts_val) = obj.get("plugin-opts").or_else(|| obj.get("plugin_opts")) {
+          if let Some(opts_str) = format_clash_ss_plugin_opts(&plugin_name, opts_val) {
+            out.insert("plugin_opts".to_string(), json!(opts_str));
+          }
+        }
+        out.insert("plugin".to_string(), json!(plugin_name));
+      }
+      Some(make_node("ss", name, server, port, Value::Object(out)))
     }
     "vmess" => {
       let uuid = obj.get("uuid").and_then(val_as_str)?;
       let security = obj
         .get("cipher")
         .and_then(val_as_str)
+        .map(|s| normalize_vmess_security(&s))
         .unwrap_or_else(|| "auto".to_string());
       let alter_id = obj
         .get("alterId")
@@ -761,7 +1197,10 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
     }
     "vless" => {
       let uuid = obj.get("uuid").and_then(val_as_str)?;
-      let flow = obj.get("flow").and_then(val_as_str);
+      let flow = obj
+        .get("flow")
+        .and_then(val_as_str)
+        .and_then(|s| normalize_vless_flow(&s));
       let tls_enabled = obj.get("tls").and_then(val_as_bool).unwrap_or(false);
       let sni = obj
         .get("servername")
@@ -806,7 +1245,7 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
       }
       Some(make_node("trojan", name, server, port, Value::Object(out)))
     }
-    "hysteria2" => {
+    "hysteria2" | "hy2" => {
       let password = obj.get("password").and_then(val_as_str)?;
       let sni = obj
         .get("sni")
@@ -818,18 +1257,49 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
       out.insert("server".to_string(), json!(server));
       out.insert("server_port".to_string(), json!(port));
       out.insert("password".to_string(), json!(password));
-      if let Some(obfs) = obj.get("obfs").and_then(val_as_str) {
-        let mut obfs_obj = serde_json::Map::new();
-        obfs_obj.insert("type".to_string(), json!(obfs));
-        if let Some(obfs_pw) = obj.get("obfs-password").and_then(val_as_str) {
-          obfs_obj.insert("password".to_string(), json!(obfs_pw));
-        }
-        out.insert("obfs".to_string(), Value::Object(obfs_obj));
+      let obfs_t = obj.get("obfs").and_then(val_as_str);
+      let obfs_p = obj.get("obfs-password").and_then(val_as_str);
+      if let Some(obfs_obj) = build_hy2_obfs(obfs_t.as_deref(), obfs_p.as_deref()) {
+        out.insert("obfs".to_string(), obfs_obj);
       }
       if let Some(tls) = build_tls_object(true, Some(sni), skip_cert, alpn, None, None, None) {
         out.insert("tls".to_string(), tls);
       }
       Some(make_node("hysteria2", name, server, port, Value::Object(out)))
+    }
+    "anytls" => {
+      let password = obj.get("password").and_then(val_as_str)?;
+      let sni = obj
+        .get("sni")
+        .or_else(|| obj.get("servername"))
+        .and_then(val_as_str)
+        .unwrap_or_else(|| server.clone());
+      let mut out = serde_json::Map::new();
+      out.insert("type".to_string(), json!("anytls"));
+      out.insert("server".to_string(), json!(server));
+      out.insert("server_port".to_string(), json!(port));
+      out.insert("password".to_string(), json!(password));
+      for (yaml_key, sb_key) in [
+        ("idle-session-check-interval", "idle_session_check_interval"),
+        ("idle-session-timeout", "idle_session_timeout"),
+      ] {
+        if let Some(v) = obj.get(yaml_key) {
+          if let Some(n) = v.as_u64() {
+            if n > 0 {
+              out.insert(sb_key.to_string(), json!(format!("{n}s")));
+            }
+          } else if let Some(s) = val_as_str(v) {
+            out.insert(sb_key.to_string(), json!(s));
+          }
+        }
+      }
+      if let Some(min_idle) = obj.get("min-idle-session").and_then(|v| v.as_u64()) {
+        out.insert("min_idle_session".to_string(), json!(min_idle));
+      }
+      if let Some(tls) = build_tls_object(true, Some(sni), skip_cert, alpn, fp, None, None) {
+        out.insert("tls".to_string(), tls);
+      }
+      Some(make_node("anytls", name, server, port, Value::Object(out)))
     }
     "tuic" => {
       let uuid = obj.get("uuid").and_then(val_as_str)?;
@@ -841,8 +1311,10 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
         .unwrap_or_else(|| server.clone());
       let cc = obj
         .get("congestion-controller")
+        .or_else(|| obj.get("congestion_control"))
         .and_then(val_as_str)
-        .unwrap_or_else(|| "bbr".to_string());
+        .map(|s| normalize_tuic_congestion_control(&s))
+        .unwrap_or("bbr");
       let mut out = serde_json::Map::new();
       out.insert("type".to_string(), json!("tuic"));
       out.insert("server".to_string(), json!(server));
@@ -945,6 +1417,20 @@ fn clash_transport_fields(
       }
       out.insert("h2-opts".to_string(), Value::Object(opts));
     }
+    Some("httpupgrade") => {
+      out.insert("network".to_string(), json!("httpupgrade"));
+      let mut opts = serde_json::Map::new();
+      if let Some(p) = path.filter(|s| !s.is_empty()) {
+        opts.insert("path".to_string(), json!(p));
+      }
+      if let Some(h) = host
+        .and_then(|raw| raw.split(',').next().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+      {
+        opts.insert("headers".to_string(), json!({ "Host": h }));
+      }
+      out.insert("ws-opts".to_string(), Value::Object(opts));
+    }
     _ => {}
   }
 }
@@ -1012,15 +1498,39 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       json!(v
         .get("scy")
         .and_then(val_as_str)
+        .map(|s| normalize_vmess_security(&s))
         .unwrap_or_else(|| "auto".to_string())),
     );
     let host = v.get("host").and_then(val_as_str);
+    let vmess_sni = v.get("sni").and_then(val_as_str).or_else(|| {
+      host
+        .as_deref()
+        .and_then(|h| h.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    });
+    let vmess_alpn: Vec<String> = v
+      .get("alpn")
+      .and_then(val_as_str)
+      .map(|s| {
+        s.split(',')
+          .map(str::trim)
+          .filter(|a| !a.is_empty())
+          .map(ToString::to_string)
+          .collect()
+      })
+      .unwrap_or_default();
     clash_tls_fields(
       &mut out,
       v.get("tls").and_then(val_as_bool).unwrap_or(false),
-      v.get("sni").and_then(val_as_str).or_else(|| host.clone()),
-      v.get("skip-cert-verify").and_then(val_as_bool).unwrap_or(false),
-      vec![],
+      vmess_sni,
+      v.get("skip-cert-verify")
+        .or_else(|| v.get("allowInsecure"))
+        .or_else(|| v.get("insecure"))
+        .and_then(val_as_bool)
+        .unwrap_or(false),
+      vmess_alpn,
       v.get("fp").and_then(val_as_str),
     );
     clash_transport_fields(
@@ -1059,24 +1569,19 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
     out.insert("port".to_string(), json!(port));
     out.insert("cipher".to_string(), json!(method));
     out.insert("password".to_string(), json!(password));
-    // plugin=obfs-local;obfs=http;obfs-host=... 形式
+    // plugin=obfs-local;obfs=http;obfs-host=... 形式（SIP003 -> clash plugin/opts）
     for pair in query.split('&') {
       if let Some((k, val)) = pair.split_once('=') {
-        if k == "plugin" {
+        if k.eq_ignore_ascii_case("plugin") {
           let decoded = percent_decode(val);
-          let mut parts = decoded.split(';');
-          if let Some(plugin) = parts.next().filter(|s| !s.is_empty()) {
+          let (raw_name, raw_opts) = decoded.split_once(';').unwrap_or((decoded.as_str(), ""));
+          if let Some(plugin) = normalize_clash_ss_plugin_name(raw_name) {
+            if let Some(opts) = parse_sip003_plugin_opts(&plugin, raw_opts) {
+              out.insert("plugin-opts".to_string(), opts);
+            }
             out.insert("plugin".to_string(), json!(plugin));
-            let mut opts = serde_json::Map::new();
-            for part in parts {
-              if let Some((ok, ov)) = part.split_once('=') {
-                opts.insert(ok.to_string(), json!(ov));
-              }
-            }
-            if !opts.is_empty() {
-              out.insert("plugin-opts".to_string(), Value::Object(opts));
-            }
           }
+          break;
         }
       }
     }
@@ -1086,7 +1591,12 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
   let parsed = Url::parse(line).ok()?;
   let scheme = parsed.scheme().to_ascii_lowercase();
   let server = parsed.host_str()?.trim_matches(['[', ']']).to_string();
-  let port = parsed.port()?;
+  let port = parsed
+    .port_or_known_default()
+    .or_else(|| match scheme.as_str() {
+      "anytls" | "trojan" | "hysteria2" | "hy2" | "tuic" => Some(443),
+      _ => None,
+    })?;
   let name = parsed
     .fragment()
     .map(percent_decode)
@@ -1101,9 +1611,15 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
   let sni = q
     .get("sni")
     .or_else(|| q.get("peer"))
+    .or_else(|| q.get("servername"))
     .cloned()
     .filter(|s| !s.is_empty());
-  let fp = q.get("fp").cloned().filter(|s| !s.is_empty());
+  let fp = q
+    .get("fp")
+    .or_else(|| q.get("fingerprint"))
+    .or_else(|| q.get("client-fingerprint"))
+    .cloned()
+    .filter(|s| !s.is_empty());
   let alpn: Vec<String> = q
     .get("alpn")
     .map(|v| {
@@ -1134,9 +1650,14 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       let r_pk = q.get("pbk").cloned().filter(|s| !s.is_empty());
       let mut out = base("vless");
       out.insert("uuid".to_string(), json!(uuid));
-      if let Some(fl) = q.get("flow").filter(|s| !s.is_empty()) {
+      if let Some(fl) = q.get("flow").and_then(|s| normalize_vless_flow(s)) {
         out.insert("flow".to_string(), json!(fl));
       }
+      let fp = if r_pk.is_some() && fp.is_none() {
+        Some("chrome".to_string())
+      } else {
+        fp
+      };
       clash_tls_fields(
         &mut out,
         sec == "tls" || sec == "reality" || r_pk.is_some(),
@@ -1163,7 +1684,7 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       Some(make_node("vless", name, server, port, Value::Object(out)))
     }
     "trojan" => {
-      let password = percent_decode(parsed.username());
+      let password = extract_uri_password(&parsed);
       if password.is_empty() {
         return None;
       }
@@ -1180,17 +1701,23 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       Some(make_node("trojan", name, server, port, Value::Object(out)))
     }
     "hysteria2" | "hy2" => {
-      let password = percent_decode(parsed.username());
+      let password = extract_uri_password(&parsed);
       if password.is_empty() {
         return None;
       }
       let mut out = base("hysteria2");
       out.insert("password".to_string(), json!(password));
-      if let Some(obfs) = q.get("obfs").filter(|s| !s.is_empty()) {
-        out.insert("obfs".to_string(), json!(obfs));
-        if let Some(pw) = q.get("obfs-password").filter(|s| !s.is_empty()) {
-          out.insert("obfs-password".to_string(), json!(pw));
-        }
+      if build_hy2_obfs(
+        q.get("obfs").map(String::as_str),
+        q.get("obfs-password").map(String::as_str),
+      )
+      .is_some()
+      {
+        out.insert("obfs".to_string(), json!("salamander"));
+        out.insert(
+          "obfs-password".to_string(),
+          json!(q.get("obfs-password").cloned().unwrap_or_default()),
+        );
       }
       if let Some(ports) = q.get("mport").filter(|s| !s.is_empty()) {
         out.insert("ports".to_string(), json!(ports));
@@ -1213,14 +1740,14 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
         json!(q
           .get("congestion_control")
           .or_else(|| q.get("congestion-controller"))
-          .cloned()
-          .unwrap_or_else(|| "bbr".to_string())),
+          .map(|s| normalize_tuic_congestion_control(s))
+          .unwrap_or("bbr")),
       );
       clash_tls_fields(&mut out, true, sni.or_else(|| Some(server.clone())), insecure, alpn, None);
       Some(make_node("tuic", name, server, port, Value::Object(out)))
     }
     "anytls" => {
-      let password = percent_decode(parsed.username());
+      let password = extract_uri_password(&parsed);
       if password.is_empty() {
         return None;
       }
@@ -1268,6 +1795,36 @@ fn push_unique_node(
   }
 }
 
+/// 整份 YAML 解析失败时（机场配置里常有我们不关心的坏段），
+/// 只截取顶层指定段（proxies: / proxy-providers:）再解析。
+fn parse_yaml_with_section_fallback(raw: &str, section: &str) -> Option<Value> {
+  if let Ok(val) = serde_yaml::from_str::<Value>(raw) {
+    return Some(val);
+  }
+  let header = format!("{section}:");
+  let mut block = String::new();
+  let mut in_section = false;
+  for line in raw.lines() {
+    if !in_section {
+      if line.trim_start().starts_with(&header) && !line.starts_with([' ', '\t']) {
+        in_section = true;
+        block.push_str(line);
+        block.push('\n');
+      }
+    } else if !line.is_empty() && !line.starts_with([' ', '\t', '#']) {
+      break;
+    } else {
+      block.push_str(line);
+      block.push('\n');
+    }
+  }
+  if block.is_empty() {
+    None
+  } else {
+    serde_yaml::from_str::<Value>(&block).ok()
+  }
+}
+
 pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, String> {
   let trimmed = raw.trim();
   if trimmed.is_empty() {
@@ -1308,7 +1865,9 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
   }
 
   if trimmed.contains("proxies:") || trimmed.contains("proxy-providers:") {
-    if let Ok(yaml_val) = serde_yaml::from_str::<Value>(trimmed) {
+    let parsed_yaml = parse_yaml_with_section_fallback(trimmed, "proxies")
+      .or_else(|| parse_yaml_with_section_fallback(trimmed, "proxy-providers"));
+    if let Some(yaml_val) = parsed_yaml {
       if let Some(proxies) = yaml_val.get("proxies").and_then(|v| v.as_array()) {
         for proxy in proxies {
           if let Some(node) = clash_proxy_to_node(proxy, None) {
@@ -1358,7 +1917,7 @@ pub fn extract_proxy_providers(raw: &str) -> Vec<ProxyProviderSpec> {
   if !trimmed.contains("proxy-providers") {
     return Vec::new();
   }
-  let Ok(yaml_val) = serde_yaml::from_str::<Value>(trimmed) else {
+  let Some(yaml_val) = parse_yaml_with_section_fallback(trimmed, "proxy-providers") else {
     return Vec::new();
   };
   let Some(providers) = yaml_val.get("proxy-providers").and_then(|v| v.as_object()) else {
@@ -1410,7 +1969,7 @@ pub fn merge_provider_nodes(
   let before = nodes.len();
   let trimmed = body.trim();
   let mut parsed: Vec<SubscriptionNode> = Vec::new();
-  if let Ok(yaml_val) = serde_yaml::from_str::<Value>(trimmed) {
+  if let Some(yaml_val) = parse_yaml_with_section_fallback(trimmed, "proxies") {
     if let Some(proxies) = yaml_val.get("proxies").and_then(|v| v.as_array()) {
       for proxy in proxies {
         if let Some(node) = clash_proxy_to_node(proxy, Some(&prefix)) {
@@ -1452,7 +2011,7 @@ fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
 
 const SUBSCRIPTION_USER_AGENTS: [&str; 3] = [
   "mihomo/1.19.35",
-  "clash-verge/v2.0.0",
+  "clash-verge/v2.2.3 clash.meta/1.19.15",
   "ClashforWindows/0.20.39",
 ];
 
@@ -1596,32 +2155,49 @@ fn body_looks_usable(body: &str) -> bool {
 
 async fn fetch_subscription_body(url: &str) -> Result<String, String> {
   let mut first_err: Option<String> = None;
-  // 先以 mihomo 标识拉取（机场按 UA 返回完整配置），解析不出再换其他 UA 重试
+  // 先以 mihomo 标识拉取（机场按 UA 返回完整配置），解析不出再换其他 UA 重试；
+  // 每阶段限时，单个 UA 卡住不拖死整条链。
   for ua in SUBSCRIPTION_USER_AGENTS {
-    match race_fetch_body(url, ua, false).await {
-      Ok(body) if body_looks_usable(&body) => return Ok(body),
-      Ok(_) => {
+    match tokio::time::timeout(Duration::from_secs(9), race_fetch_body(url, ua, false)).await {
+      Ok(Ok(body)) if body_looks_usable(&body) => return Ok(body),
+      Ok(Ok(_)) => {
         if first_err.is_none() {
           first_err = Some("订阅内容未能解析出节点".to_string());
         }
       }
-      Err(err) => {
+      Ok(Err(err)) => {
         if first_err.is_none() {
           first_err = Some(err);
         }
       }
+      Err(_) => {
+        if first_err.is_none() {
+          first_err = Some("拉取订阅超时".to_string());
+        }
+      }
     }
   }
-  if let Ok(body) = race_fetch_body(url, SUBSCRIPTION_USER_AGENTS[0], true).await {
-    if body_looks_usable(&body) {
-      return Ok(body);
+  for ua in &SUBSCRIPTION_USER_AGENTS[..2] {
+    if let Ok(Ok(body)) =
+      tokio::time::timeout(Duration::from_secs(7), race_fetch_body(url, ua, true)).await
+    {
+      if body_looks_usable(&body) {
+        return Ok(body);
+      }
     }
   }
   #[cfg(desktop)]
   {
-    if let Ok(body) = fetch_body_via_system_curl(url, SUBSCRIPTION_USER_AGENTS[0]).await {
-      if body_looks_usable(&body) {
-        return Ok(body);
+    for ua in &SUBSCRIPTION_USER_AGENTS[..2] {
+      if let Ok(Ok(body)) = tokio::time::timeout(
+        Duration::from_secs(8),
+        fetch_body_via_system_curl(url, ua),
+      )
+      .await
+      {
+        if body_looks_usable(&body) {
+          return Ok(body);
+        }
       }
     }
   }
@@ -1669,7 +2245,7 @@ pub async fn fetch_subscription_nodes(source: &str) -> Result<Vec<SubscriptionNo
     return Err("请输入订阅链接或节点分享内容".to_string());
   }
   if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-    return tokio::time::timeout(Duration::from_secs(45), async {
+    return tokio::time::timeout(Duration::from_secs(60), async {
       let body = fetch_subscription_body(trimmed).await?;
       parse_with_providers(&body).await
     })
@@ -1858,15 +2434,30 @@ fn resolve_domain_strategy(enable_ipv6: bool, ipv4_route: bool) -> &'static str 
 #[cfg(any(desktop, mobile, test))]
 fn build_dns_block(detour: &str, enable_ipv6: bool, ipv4_route: bool) -> Value {
   let strategy = resolve_domain_strategy(enable_ipv6, ipv4_route);
-  let (tag, address) = if ipv4_route {
-    ("direct_dns", "https://223.5.5.5/dns-query")
+  // sing-box 1.12 新 DNS server 格式（旧 address 写法已弃用）
+  let (tag, server_obj) = if ipv4_route {
+    (
+      "direct_dns",
+      json!({
+        "type": "https",
+        "tag": "direct_dns",
+        "server": "223.5.5.5",
+        "detour": detour
+      }),
+    )
   } else {
-    ("direct_dns_v6", "2400:3200::1")
+    (
+      "direct_dns_v6",
+      json!({
+        "type": "udp",
+        "tag": "direct_dns_v6",
+        "server": "2400:3200::1",
+        "detour": detour
+      }),
+    )
   };
   json!({
-    "servers": [
-      { "tag": tag, "address": address, "detour": detour }
-    ],
+    "servers": [server_obj],
     "final": tag,
     "strategy": strategy
   })
@@ -2261,9 +2852,14 @@ pub fn build_singbox_config(
 }
 
 #[cfg(any(mobile, test))]
-fn apply_outbound_domain_strategy(ob: &mut serde_json::Map<String, Value>, strategy: &str) {
-  ob.entry("domain_strategy".to_string())
-    .or_insert_with(|| json!(strategy));
+fn apply_outbound_domain_resolver(
+  ob: &mut serde_json::Map<String, Value>,
+  dns_tag: &str,
+  strategy: &str,
+) {
+  ob.remove("domain_strategy");
+  ob.entry("domain_resolver".to_string())
+    .or_insert_with(|| json!({ "server": dns_tag, "strategy": strategy }));
 }
 
 #[cfg(any(mobile, test))]
@@ -2277,6 +2873,7 @@ pub fn build_singbox_config_full(
 ) -> Value {
   let ipv4_route = has_ipv4_route();
   let domain_strategy = resolve_domain_strategy(enable_ipv6, ipv4_route);
+  let dns_tag = if ipv4_route { "direct_dns" } else { "direct_dns_v6" };
   let mut inbounds = Vec::with_capacity(entries.len() + chained.len() + 1);
   let mut outbounds = Vec::with_capacity(entries.len() + chained.len() + 3);
   let mut rules = Vec::with_capacity(entries.len() + chained.len() + 1);
@@ -2295,8 +2892,9 @@ pub fn build_singbox_config_full(
       Value::Object(map) => map,
       _ => serde_json::Map::new(),
     };
+    sanitize_singbox_outbound(&mut ob);
     ob.insert("tag".to_string(), json!(out_tag));
-    apply_outbound_domain_strategy(&mut ob, domain_strategy);
+    apply_outbound_domain_resolver(&mut ob, dns_tag, domain_strategy);
     if *bypass_tun {
       if let Some(iface) = bypass_iface {
         ob.insert("bind_interface".to_string(), json!(iface));
@@ -2315,9 +2913,9 @@ pub fn build_singbox_config_full(
       Value::Object(map) => map,
       _ => serde_json::Map::new(),
     };
+    sanitize_singbox_outbound(&mut ob);
     ob.insert("tag".to_string(), json!("__relay__"));
-    ob.remove("detour");
-    apply_outbound_domain_strategy(&mut ob, domain_strategy);
+    apply_outbound_domain_resolver(&mut ob, dns_tag, domain_strategy);
     if relay_spec.bypass_tun {
       if let Some(iface) = bypass_iface {
         ob.insert("bind_interface".to_string(), json!(iface));
@@ -2349,7 +2947,7 @@ pub fn build_singbox_config_full(
         if let Some(map) = ob_val.as_object_mut() {
           map.insert("tag".to_string(), json!(out_tag));
           map.insert("detour".to_string(), json!("__relay__"));
-          apply_outbound_domain_strategy(map, domain_strategy);
+          apply_outbound_domain_resolver(map, dns_tag, domain_strategy);
         }
         inbounds.push(json!({
           "type": "mixed",
@@ -2366,10 +2964,11 @@ pub fn build_singbox_config_full(
     }
   }
 
+  let default_resolver = json!({ "server": dns_tag, "strategy": domain_strategy });
   outbounds.push(json!({
     "type": "direct",
     "tag": "direct",
-    "domain_strategy": domain_strategy,
+    "domain_resolver": default_resolver,
   }));
   if any_bypass {
     if let Some(iface) = bypass_iface {
@@ -2377,7 +2976,7 @@ pub fn build_singbox_config_full(
         "type": "direct",
         "tag": "direct_bypass",
         "bind_interface": iface,
-        "domain_strategy": domain_strategy,
+        "domain_resolver": default_resolver,
       }));
     }
   }
@@ -2387,6 +2986,7 @@ pub fn build_singbox_config_full(
     "inbounds": inbounds,
     "outbounds": outbounds,
     "route": {
+      "default_domain_resolver": default_resolver,
       "rules": rules,
       "final": "direct",
     }
@@ -2410,6 +3010,8 @@ pub fn build_singbox_test_config(
 ) -> Value {
   let ipv4_route = has_ipv4_route();
   let domain_strategy = resolve_domain_strategy(enable_ipv6, ipv4_route);
+  let dns_tag = if ipv4_route { "direct_dns" } else { "direct_dns_v6" };
+  let default_resolver = json!({ "server": dns_tag, "strategy": domain_strategy });
   let mut outbounds = Vec::with_capacity(nodes.len() + 2);
   for (idx, node) in nodes.iter().enumerate() {
     let out_tag = format!("out_{idx}");
@@ -2417,8 +3019,9 @@ pub fn build_singbox_test_config(
       Value::Object(map) => map,
       _ => serde_json::Map::new(),
     };
+    sanitize_singbox_outbound(&mut ob);
     ob.insert("tag".to_string(), json!(out_tag));
-    apply_outbound_domain_strategy(&mut ob, domain_strategy);
+    apply_outbound_domain_resolver(&mut ob, dns_tag, domain_strategy);
     if let Some(iface) = bypass_iface {
       ob.insert("bind_interface".to_string(), json!(iface));
     }
@@ -2427,23 +3030,25 @@ pub fn build_singbox_test_config(
   outbounds.push(json!({
     "type": "direct",
     "tag": "direct",
-    "domain_strategy": domain_strategy,
+    "domain_resolver": default_resolver,
   }));
   if let Some(iface) = bypass_iface {
     outbounds.push(json!({
       "type": "direct",
       "tag": "direct_bypass",
       "bind_interface": iface,
-      "domain_strategy": domain_strategy,
+      "domain_resolver": default_resolver,
     }));
   }
 
   let route = match bypass_iface {
     Some(iface) => json!({
       "default_interface": iface,
+      "default_domain_resolver": default_resolver,
       "final": "direct",
     }),
     None => json!({
+      "default_domain_resolver": default_resolver,
       "final": "direct",
     }),
   };
@@ -2491,13 +3096,18 @@ mod desktop_runtime {
   use std::collections::HashMap;
   use std::path::PathBuf;
   use std::process::{Child, Command, Stdio};
+  use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{Mutex, OnceLock};
   use tauri::{AppHandle, Manager};
 
   struct ManagedChild {
     config_hash: String,
+    work_dir: PathBuf,
     child: Child,
   }
+
+  static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+  static CONFIG_SEQ: AtomicU64 = AtomicU64::new(1);
 
   static CHILD_STATE: OnceLock<Mutex<Option<ManagedChild>>> = OnceLock::new();
   static POOL_LOCAL_URLS: OnceLock<std::sync::RwLock<HashMap<String, Vec<PoolLocalNode>>>> =
@@ -2528,6 +3138,8 @@ mod desktop_runtime {
       "x86_64-apple-darwin"
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
       "x86_64-pc-windows-msvc"
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+      "aarch64-pc-windows-msvc"
     } else {
       ""
     };
@@ -2609,9 +3221,12 @@ mod desktop_runtime {
       const CREATE_NO_WINDOW: u32 = 0x0800_0000;
       cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd
+    let child = cmd
       .spawn()
-      .map_err(|e| format!("启动 mihomo 内核失败: {e}"))
+      .map_err(|e| format!("启动 mihomo 内核失败: {e}"))?;
+    #[cfg(windows)]
+    crate::platform::assign_child_to_kill_on_close_job(&child);
+    Ok(child)
   }
 
   /// 读 mihomo.log 尾部关键行（优先含 error/fatal/level=error 的行）。
@@ -2672,6 +3287,7 @@ mod desktop_runtime {
         if let Some(mut managed) = guard.take() {
           let _ = managed.child.kill();
           let _ = managed.child.wait();
+          let _ = std::fs::remove_dir_all(&managed.work_dir);
         }
       }
     }
@@ -2731,11 +3347,18 @@ mod desktop_runtime {
     sub_dir: &str,
     config: &Value,
   ) -> Result<(PathBuf, PathBuf), String> {
-    let dir = runtime_dir(app)?.join(sub_dir);
+    // 每次唯一目录：新旧进程交接、并发测速互不踩配置/日志文件，用完由调用方删目录。
+    let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = runtime_dir(app)?.join(format!("{sub_dir}-{seq}"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 mihomo 运行目录失败: {e}"))?;
     let cfg_path = dir.join("config.yaml");
-    let yaml = mihomo_config_to_yaml(config)?;
-    std::fs::write(&cfg_path, yaml).map_err(|e| format!("写入 mihomo 配置失败: {e}"))?;
+    let written = mihomo_config_to_yaml(config).and_then(|yaml| {
+      std::fs::write(&cfg_path, yaml).map_err(|e| format!("写入 mihomo 配置失败: {e}"))
+    });
+    if let Err(err) = written {
+      let _ = std::fs::remove_dir_all(&dir);
+      return Err(err);
+    }
     Ok((dir, cfg_path))
   }
 
@@ -2826,6 +3449,8 @@ mod desktop_runtime {
     relay: &crate::storage::RelayProxyConfig,
     accounts: &[crate::storage::AccountRecord],
   ) -> Result<(), String> {
+    let _sync_guard = SYNC_LOCK.lock().await;
+
     let mut flat_items: Vec<(String, &SubscriptionNode, bool)> = Vec::new();
     for pool in pools {
       for node in collect_active_pool_nodes(pool) {
@@ -2846,11 +3471,13 @@ mod desktop_runtime {
           if raw.is_empty() {
             return None;
           }
-          let resolved = crate::platform::resolve_proxy_url_template(
+          let resolved = crate::platform::resolve_proxy_url_template_with_session(
             raw,
             a.provider_id.as_str(),
             &a.uuid,
             Some(&a.alias),
+            a.proxy_session_nonce.as_deref(),
+            false,
           );
           if build_manual_proxy(&resolved, "check", Some("__relay__"), None).is_err() {
             return None;
@@ -2910,15 +3537,14 @@ mod desktop_runtime {
     let next_hash = format!("{:x}", hasher.finalize());
 
     {
+      // 配置未变且进程活着直接返回；变了也先留着旧进程，
+      // 新进程就绪后再交接，启动失败不丢现有可用代理。
       let lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
       if let Ok(mut guard) = lock.lock() {
         if let Some(ref mut existing) = *guard {
           if existing.config_hash == next_hash && matches!(existing.child.try_wait(), Ok(None)) {
             return Ok(());
           }
-          let _ = existing.child.kill();
-          let _ = existing.child.wait();
-          *guard = None;
         }
       }
     }
@@ -2926,7 +3552,7 @@ mod desktop_runtime {
     let bin = resolve_mihomo_binary()?;
     // 启动失败按日志点名剔除节点重试一次（attempt 0 失败 -> 剔除 -> attempt 1）。
     let mut attempt = 0;
-    let (ports, child) = loop {
+    let (ports, child, work_dir) = loop {
     let total_ports = flat_items.len()
       + if relay_spec.is_some() { 1 } else { 0 }
       + chained_specs.len()
@@ -2968,10 +3594,17 @@ mod desktop_runtime {
     )?;
     let (work_dir, cfg_path) = write_mihomo_config(app, "mihomo-runtime", &built.config)?;
 
-    let mut child = spawn_mihomo_process(&bin, &work_dir, &cfg_path)?;
+    let mut child = match spawn_mihomo_process(&bin, &work_dir, &cfg_path) {
+      Ok(c) => c,
+      Err(err) => {
+        let _ = std::fs::remove_dir_all(&work_dir);
+        return Err(err);
+      }
+    };
     if let Err(err) = wait_port_ready(controller_port, &mut child, &work_dir).await {
       let _ = child.kill();
       let _ = child.wait();
+      let _ = std::fs::remove_dir_all(&work_dir);
       attempt += 1;
       if attempt > 1 || flat_items.len() <= 1 {
         return Err(err);
@@ -2987,7 +3620,7 @@ mod desktop_runtime {
       }
       continue;
     }
-    break (ports, child);
+    break (ports, child, work_dir);
     };
     let pool_ports = &ports[..flat_items.len()];
     let relay_port = if relay_spec.is_some() {
@@ -3030,12 +3663,20 @@ mod desktop_runtime {
       *w = next_chained_map;
     }
 
-    let child_lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = child_lock.lock() {
-      *guard = Some(ManagedChild {
-        config_hash: next_hash,
-        child,
-      });
+    let prev_child = {
+      let child_lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
+      child_lock.lock().ok().and_then(|mut guard| {
+        guard.replace(ManagedChild {
+          config_hash: next_hash,
+          work_dir,
+          child,
+        })
+      })
+    };
+    if let Some(mut old) = prev_child {
+      let _ = old.child.kill();
+      let _ = old.child.wait();
+      let _ = std::fs::remove_dir_all(&old.work_dir);
     }
 
     Ok(())
@@ -3079,14 +3720,14 @@ mod desktop_runtime {
     let mut child = match spawn_mihomo_process(&bin, &work_dir, &cfg_path) {
       Ok(c) => c,
       Err(err) => {
-        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_dir_all(&work_dir);
         return Err(err);
       }
     };
     if let Err(err) = wait_port_ready(controller_port, &mut child, &work_dir).await {
       let _ = child.kill();
       let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
+      let _ = std::fs::remove_dir_all(&work_dir);
       return Err(err);
     }
 
@@ -3098,7 +3739,7 @@ mod desktop_runtime {
 
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_dir_all(&work_dir);
 
     let mut result = res?;
     let route_tag = format!("中转({}) → 落地代理", relay_spec.label);
@@ -3157,14 +3798,14 @@ mod desktop_runtime {
     let mut child = match spawn_mihomo_process(&bin, &work_dir, &cfg_path) {
       Ok(c) => c,
       Err(err) => {
-        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_dir_all(&work_dir);
         return Err(err);
       }
     };
     if let Err(err) = wait_port_ready(controller_port, &mut child, &work_dir).await {
       let _ = child.kill();
       let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
+      let _ = std::fs::remove_dir_all(&work_dir);
       return Err(err);
     }
 
@@ -3173,7 +3814,7 @@ mod desktop_runtime {
 
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_dir_all(&work_dir);
 
     let mut result = res?;
     result.route_label = Some(format!("中转({}) → 落地代理", relay_spec.label));
@@ -3218,21 +3859,21 @@ mod desktop_runtime {
     let mut child = match spawn_mihomo_process(&bin, &work_dir, &cfg_path) {
       Ok(c) => c,
       Err(err) => {
-        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_dir_all(&work_dir);
         return Err(err);
       }
     };
     if let Err(err) = wait_port_ready(controller_port, &mut child, &work_dir).await {
       let _ = child.kill();
       let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
+      let _ = std::fs::remove_dir_all(&work_dir);
       return Err(err);
     }
     let local_proxy = format!("http://127.0.0.1:{port}");
     let res = crate::platform::probe_proxy_ip_quality(&local_proxy, account_timezone).await;
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_dir_all(&work_dir);
     let mut result = res?;
     result.route_label = Some(format!(
       "[{}] {}",
@@ -3249,8 +3890,8 @@ mod desktop_runtime {
     bypass_iface: Option<&str>,
     enable_ipv6: bool,
   ) -> Result<Vec<(String, String, Result<(u64, String), String>)>, String> {
-    const PROBE_PRIMARY: &str = "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
-    const PROBE_FALLBACK: &str = "http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204";
+    const PROBE_PRIMARY: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
+    const PROBE_FALLBACK: &str = "https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204";
 
     let clash_api_port = *allocate_free_ports(1)?
       .first()
@@ -3261,11 +3902,17 @@ mod desktop_runtime {
     let proxy_names = built.proxy_names.clone();
     let (work_dir, cfg_path) = write_mihomo_config(app, "mihomo-test", &built.config)?;
 
-    let mut child = spawn_mihomo_process(bin, &work_dir, &cfg_path)?;
+    let mut child = match spawn_mihomo_process(bin, &work_dir, &cfg_path) {
+      Ok(c) => c,
+      Err(err) => {
+        let _ = std::fs::remove_dir_all(&work_dir);
+        return Err(err);
+      }
+    };
     if let Err(err) = wait_port_ready(clash_api_port, &mut child, &work_dir).await {
       let _ = child.kill();
       let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
+      let _ = std::fs::remove_dir_all(&work_dir);
       return Err(err);
     }
 
@@ -3364,7 +4011,7 @@ mod desktop_runtime {
 
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_dir_all(&work_dir);
     Ok(results)
   }
 
@@ -3997,5 +4644,107 @@ default            192.168.1.1        UGScIg                en0
     let names = ["入口-日本-1", "入口-日本-2", "入口-美国-1"];
     assert_eq!(proxy_names_in_log(log, &names), vec!["入口-日本-2"]);
     assert!(proxy_names_in_log("all good", &names).is_empty());
+  }
+
+  #[test]
+  fn parse_uri_normalizes_flow_password_port_and_plugin() {
+    // vless: flow 归一 + reality 缺指纹默认 chrome
+    let nodes = parse_subscription_content(
+      "vless://11111111-2222-3333-4444-555555555555@us.example.com:443?security=reality&pbk=pk1&sid=s1&sni=example.com&flow=xtls-rprx-vision-udp443#US",
+    )
+    .unwrap();
+    assert_eq!(nodes[0].outbound["flow"], json!("xtls-rprx-vision"));
+    assert_eq!(nodes[0].outbound["client-fingerprint"], json!("chrome"));
+
+    // trojan: user:pass 整段是密码、缺端口默认 443、名称里的 + 不变空格
+    let nodes =
+      parse_subscription_content("trojan://user1:pass1@sg.example.com?sni=sg.example.com#A+B")
+        .unwrap();
+    assert_eq!(nodes[0].port, 443);
+    assert_eq!(nodes[0].name, "A+B");
+    assert_eq!(nodes[0].outbound["password"], json!("user1:pass1"));
+
+    // hy2: 非 salamander obfs 丢弃；anytls 缺端口默认 443
+    let nodes = parse_subscription_content(
+      "hy2://pw@hy.example.com:443?sni=hy.example.com&obfs=foo&obfs-password=x#HY\nanytls://apw@any.example.com?sni=any.example.com#ANY",
+    )
+    .unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert!(nodes[0].outbound.get("obfs").is_none());
+    assert_eq!(nodes[1].protocol, "anytls");
+    assert_eq!(nodes[1].port, 443);
+
+    // ss: SIP003 plugin 转 clash plugin/opts
+    let ss_creds = base64::engine::general_purpose::STANDARD.encode(b"aes-128-gcm:pass123");
+    let uri = format!(
+      "ss://{ss_creds}@hk.example.com:8388?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com#HK"
+    );
+    let nodes = parse_subscription_content(&uri).unwrap();
+    assert_eq!(nodes[0].outbound["plugin"], json!("obfs"));
+    assert_eq!(nodes[0].outbound["plugin-opts"]["mode"], json!("http"));
+    assert_eq!(nodes[0].outbound["plugin-opts"]["host"], json!("cdn.example.com"));
+
+    // vmess: cipher 归一
+    let vmess_json = json!({
+      "ps": "VM", "add": "jp.example.com", "port": "443",
+      "id": "11111111-1111-1111-1111-111111111111", "aid": "0",
+      "scy": "bogus-cipher", "net": "tcp", "tls": ""
+    })
+    .to_string();
+    let vmess_b64 = base64::engine::general_purpose::STANDARD.encode(vmess_json.as_bytes());
+    let nodes = parse_subscription_content(&format!("vmess://{vmess_b64}")).unwrap();
+    assert_eq!(nodes[0].outbound["cipher"], json!("auto"));
+  }
+
+  #[test]
+  fn parse_clash_yaml_falls_back_to_proxies_section() {
+    // 整份 YAML 有坏段时只截 proxies 段
+    let yaml = "proxies:\n  - name: \"HK\"\n    type: ss\n    server: hk.example.com\n    port: 8388\n    cipher: aes-256-gcm\n    password: secret\nbroken: [unclosed\n";
+    let nodes = parse_subscription_content(yaml).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].protocol, "ss");
+  }
+
+  #[test]
+  fn singbox_mobile_config_uses_new_dns_and_sanitizes() {
+    // clash anytls -> sing-box outbound（移动端）
+    let clash_anytls = json!({
+      "name": "ANY", "type": "anytls", "server": "any.example.com", "port": 443,
+      "password": "apw", "sni": "any.example.com", "skip-cert-verify": true,
+      "client-fingerprint": "chrome"
+    });
+    let ob = clash_to_singbox_outbound(&clash_anytls).unwrap();
+    assert_eq!(ob["type"], json!("anytls"));
+    assert_eq!(ob["tls"]["enabled"], json!(true));
+    assert_eq!(ob["tls"]["server_name"], json!("any.example.com"));
+
+    // 旧格式 vless 无效 flow 在生成移动端配置时被清洗，DNS 用 1.12 新格式
+    let legacy = SubscriptionNode {
+      id: "sb_old2".to_string(),
+      name: "旧VLESS2".to_string(),
+      protocol: "vless".to_string(),
+      server: "us.example.com".to_string(),
+      port: 443,
+      outbound: json!({
+        "type": "vless", "server": "us.example.com", "server_port": 443,
+        "uuid": "11111111-2222-3333-4444-555555555555",
+        "flow": "xtls-rprx-direct",
+        "tls": { "enabled": true, "server_name": "sni.example.com" }
+      }),
+      enabled: true,
+    };
+    let cfg = build_singbox_config_full(&[(18000, &legacy, false)], None, None, &[], None, false);
+    assert!(cfg["outbounds"][0].get("flow").is_none());
+    assert_eq!(
+      cfg["outbounds"][0]["domain_resolver"]["server"],
+      cfg["dns"]["final"]
+    );
+    assert_eq!(
+      cfg["route"]["default_domain_resolver"]["server"],
+      cfg["dns"]["final"]
+    );
+    let server0 = &cfg["dns"]["servers"][0];
+    assert!(server0.get("address").is_none());
+    assert!(server0["type"] == json!("https") || server0["type"] == json!("udp"));
   }
 }

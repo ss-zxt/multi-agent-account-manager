@@ -85,10 +85,11 @@ type EventHandler<T> = (event: { payload: T }) => void;
 // 其余事件（下载/通知/桌面控制/更新进度）网页版不推送，注册成功但不触发。
 export async function listen<T>(
   event: string,
-  handler: EventHandler<T>
+  handler: EventHandler<T>,
+  options?: { target?: string }
 ): Promise<() => void> {
   if (!isWebMirror) {
-    return tauriListen<T>(event, handler as never);
+    return tauriListen<T>(event, handler as never, options);
   }
   if (event !== "manager-state-changed") {
     return () => {};
