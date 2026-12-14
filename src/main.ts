@@ -22,6 +22,7 @@ import type {
   AccountKey,
   AccountRecord,
   AliasmodeInstallResult,
+  AliasmodeEmbedState,
   AliasmodeProfile,
   AliasmodeStatus,
   AiReplyNotificationPayload,
@@ -435,6 +436,7 @@ type ModalMode =
       aliasmodeEnabled: boolean;
       aliasmodeApiBase: string;
       aliasmodeCloseOnSwitch: boolean;
+      aliasmodeEmbedWindow: boolean;
       aliasmodeStatus?: AliasmodeStatus | null;
       aliasmodeChecking?: boolean;
       aliasmodeDownloading?: boolean;
@@ -1265,6 +1267,8 @@ let aliasmodeStageKey = "";
 let aliasmodeStageActive: boolean | null = null;
 let aliasmodeStageBusy = false;
 let aliasmodeStageError = "";
+let aliasmodeEmbedState: AliasmodeEmbedState | null = null;
+let aliasmodeEmbedPollTimer: number | null = null;
 let cueTokenDraft = "";
 let cueStageError = "";
 let cueShowTokenPaste = false;
@@ -6674,6 +6678,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("切走账号时关闭其 AliasMode 环境（关 = 保活，回来秒开）")}</span>
           <input id="modal-aliasmode-close-on-switch-checkbox" class="setting-checkbox" type="checkbox" ${modal.aliasmodeCloseOnSwitch ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
+        ${state.platform === "windows" ? `
+        <label class="setting-row" for="modal-aliasmode-embed-window-checkbox">
+          <span class="setting-label">${tHtml("内嵌显示环境窗口（Windows 实验：环境浏览器直接显示在叠号右侧，失败自动回退独立窗口）")}</span>
+          <input id="modal-aliasmode-embed-window-checkbox" class="setting-checkbox" type="checkbox" ${modal.aliasmodeEmbedWindow ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>` : ""}
         ${modal.aliasmodeStatus?.connected && modal.aliasmodeStatus.resolvedApiBase
           ? `<div class="modal-hint">${tHtml("实际接口 {0}", escapeHtml(modal.aliasmodeStatus.resolvedApiBase))}${modal.aliasmodeStatus.apiBaseAutoDiscovered ? tHtml("（自动发现：配置的端口连不上，AliasMode 实际落在该端口）") : ""}</div>
              ${modal.aliasmodeStatus.apiBaseAutoDiscovered && modal.aliasmodeStatus.resolvedApiBase !== modal.aliasmodeApiBase.trim().replace(/\/$/, "") ? `<div class="mcp-btn-row"><button id="modal-aliasmode-save-discovered-btn" class="btn mini-test-btn" type="button" ${saving || modal.aliasmodeChecking ? "disabled" : ""}>${tHtml("保存为接口地址")}</button></div>` : ""}`
@@ -9749,6 +9758,47 @@ function aliasmodeGlobalEnabled(state?: ManagerSnapshot | null): boolean {
   return Boolean((state ?? snapshot)?.settings.aliasmodeEnabled);
 }
 
+/// 内嵌显示是否生效：仅 Windows 且设置开启（默认开）。失败时顶部条显示回退原因。
+function aliasmodeEmbedEnabled(state?: ManagerSnapshot | null): boolean {
+  const st = state ?? snapshot;
+  return Boolean(
+    st && st.platform === "windows" && st.settings.aliasmodeEmbedWindow !== false
+  );
+}
+
+async function refreshAliasmodeEmbedState(acc: AccountRecord): Promise<void> {
+  try {
+    aliasmodeEmbedState = await invoke<AliasmodeEmbedState>("aliasmode_embed_state", {
+      providerId: acc.providerId,
+      uuid: acc.uuid,
+    });
+  } catch {
+    aliasmodeEmbedState = null;
+  }
+}
+
+/// 切到环境账号后后端在后台启动+收编，前端轮询几次内嵌状态刷新顶部条。
+function scheduleAliasmodeEmbedPoll(acc: AccountRecord): void {
+  if (aliasmodeEmbedPollTimer !== null) {
+    window.clearTimeout(aliasmodeEmbedPollTimer);
+    aliasmodeEmbedPollTimer = null;
+  }
+  let tries = 0;
+  const tick = async () => {
+    aliasmodeEmbedPollTimer = null;
+    const active = snapshot?.activeAccount;
+    if (!active || active.providerId !== acc.providerId || active.uuid !== acc.uuid) return;
+    if (modal.kind !== "none") return;
+    await refreshAliasmodeEmbedState(acc);
+    rerenderPreservingScroll();
+    tries += 1;
+    if (!aliasmodeEmbedState?.embedded && !aliasmodeEmbedState?.error && tries < 16) {
+      aliasmodeEmbedPollTimer = window.setTimeout(() => void tick(), 700);
+    }
+  };
+  aliasmodeEmbedPollTimer = window.setTimeout(() => void tick(), 500);
+}
+
 async function refreshAliasmodeStageState(acc: AccountRecord): Promise<void> {
   const key = `${acc.providerId}:${acc.uuid}:${acc.aliasmodeProfileId ?? ""}`;
   if (aliasmodeStageBusy) return;
@@ -9809,6 +9859,36 @@ function renderAliasmodeStageCard(state: ManagerSnapshot, acc: AccountRecord): s
       : active
         ? t("● 运行中")
         : t("○ 未打开");
+  if (aliasmodeEmbedEnabled(state)) {
+    const embed = aliasmodeEmbedState;
+    const embedText = embed?.embedded
+      ? t("已内嵌显示")
+      : embed?.poppedOut
+        ? t("独立窗口中")
+        : embed?.error
+          ? t("内嵌失败，已回退独立窗口")
+          : t("正在内嵌…");
+    return `
+    <main class="aliasmode-embed-stage">
+      <div class="aliasmode-embed-bar">
+        <span class="aliasmode-embed-title">${escapeHtml(localizeAccountAlias(acc.alias))} · ${escapeHtml(envName)}</span>
+        <span class="aliasmode-embed-status">${escapeHtml(statusText)} · ${escapeHtml(embedText)}</span>
+        <span class="aliasmode-embed-actions">
+          ${embed?.embedded
+            ? `<button id="aliasmode-popout-btn" class="btn mini-test-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("弹出窗口")}</button>`
+            : `<button id="aliasmode-embed-btn" class="btn mini-test-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("重新嵌入")}</button>`}
+          <button id="aliasmode-close-btn" class="btn mini-test-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("关闭环境")}</button>
+          <button class="btn mini-test-btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}">${tHtml("换运行方式")}</button>
+        </span>
+      </div>
+      <div class="aliasmode-embed-area">
+        ${embed?.error && !embed.embedded ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(embed.error))}</div>` : ""}
+        ${known && aliasmodeStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(aliasmodeStageError))}</div>` : ""}
+        <div class="modal-hint">${embed?.embedded ? "" : tHtml("环境窗口内嵌后会显示在这里；没出现时点「重新嵌入」，或在独立窗口里继续使用。")}</div>
+      </div>
+    </main>
+  `;
+  }
   return `
     <main class="right-placeholder">
       <div class="stage-card aliasmode-stage-card">
@@ -15132,6 +15212,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       aliasmodeEnabled: Boolean(state.settings.aliasmodeEnabled),
       aliasmodeApiBase: state.settings.aliasmodeApiBase || "http://127.0.0.1:50400",
       aliasmodeCloseOnSwitch: Boolean(state.settings.aliasmodeCloseOnSwitch),
+      aliasmodeEmbedWindow: state.settings.aliasmodeEmbedWindow !== false,
       aliasmodeStatus: null,
       aliasmodeChecking: false,
       aliasmodeDownloading: false,
@@ -18505,6 +18586,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.aliasmodeCloseOnSwitch = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelector<HTMLInputElement>("#modal-aliasmode-embed-window-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.aliasmodeEmbedWindow = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
   document.querySelector<HTMLInputElement>("#modal-aliasmode-api-base-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "settings") {
       modal.aliasmodeApiBase = (ev.currentTarget as HTMLInputElement).value;
@@ -18554,6 +18640,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         enabled: currentModal.aliasmodeEnabled,
         apiBase: resolved,
         closeOnSwitch: currentModal.aliasmodeCloseOnSwitch,
+        embedWindow: currentModal.aliasmodeEmbedWindow,
       });
       if (modal === currentModal) {
         currentModal.aliasmodeApiBase = resolved;
@@ -20122,8 +20209,60 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     render();
   });
 
-  // AliasMode 状态卡首次出现时查询一次环境运行状态。
-  if (document.querySelector("#aliasmode-open-btn") && snapshot?.activeAccount) {
+  document.querySelector("#aliasmode-embed-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget as HTMLElement;
+    const providerId = btn.dataset.providerId;
+    const uuid = btn.dataset.uuid;
+    if (!providerId || !uuid || aliasmodeStageBusy) return;
+    aliasmodeStageBusy = true;
+    aliasmodeStageError = "";
+    render();
+    try {
+      aliasmodeEmbedState = await invoke<AliasmodeEmbedState>("aliasmode_embed_account", {
+        providerId,
+        uuid,
+      });
+      const acc = snapshot?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+      if (acc) {
+        aliasmodeStageKey = `${acc.providerId}:${acc.uuid}:${acc.aliasmodeProfileId ?? ""}`;
+        aliasmodeStageActive = true;
+      }
+    } catch (err) {
+      aliasmodeStageError = String(err);
+      const acc = snapshot?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+      if (acc) await refreshAliasmodeEmbedState(acc);
+    } finally {
+      aliasmodeStageBusy = false;
+      render();
+    }
+  });
+
+  document.querySelector("#aliasmode-popout-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget as HTMLElement;
+    const providerId = btn.dataset.providerId;
+    const uuid = btn.dataset.uuid;
+    if (!providerId || !uuid || aliasmodeStageBusy) return;
+    aliasmodeStageBusy = true;
+    render();
+    try {
+      aliasmodeEmbedState = await invoke<AliasmodeEmbedState>("aliasmode_popout_account", {
+        providerId,
+        uuid,
+      });
+    } catch (err) {
+      aliasmodeStageError = String(err);
+    } finally {
+      aliasmodeStageBusy = false;
+      render();
+    }
+  });
+
+  // AliasMode 状态卡/内嵌顶部条首次出现时查询环境运行状态并轮询内嵌状态。
+  if (
+    (document.querySelector("#aliasmode-open-btn") ||
+      document.querySelector(".aliasmode-embed-bar")) &&
+    snapshot?.activeAccount
+  ) {
     const stageAcc = snapshot.accounts.find(
       (a) =>
         a.providerId === snapshot?.activeAccount?.providerId &&
@@ -20136,6 +20275,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       !aliasmodeStageBusy
     ) {
       void refreshAliasmodeStageState(stageAcc);
+      if (aliasmodeEmbedEnabled(snapshot)) {
+        aliasmodeEmbedState = null;
+        scheduleAliasmodeEmbedPoll(stageAcc);
+      }
     }
   }
 
@@ -20381,6 +20524,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           enabled: Boolean(snapshot?.settings.aliasmodeEnabled),
           apiBase: snapshot?.settings.aliasmodeApiBase || "http://127.0.0.1:50400",
           closeOnSwitch: Boolean(snapshot?.settings.aliasmodeCloseOnSwitch),
+          embedWindow: snapshot?.settings.aliasmodeEmbedWindow !== false,
         };
         const curBridge = snapshot?.settings.browserBridge;
         const bridgeChanged =
@@ -20423,12 +20567,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           !isMobilePlatform(state.platform) &&
           (prevAliasmode.enabled !== currentModal.aliasmodeEnabled ||
             prevAliasmode.apiBase !== currentModal.aliasmodeApiBase.trim() ||
-            prevAliasmode.closeOnSwitch !== currentModal.aliasmodeCloseOnSwitch)
+            prevAliasmode.closeOnSwitch !== currentModal.aliasmodeCloseOnSwitch ||
+            prevAliasmode.embedWindow !== currentModal.aliasmodeEmbedWindow)
         ) {
           saved = await callCommand("aliasmode_update_settings", {
             enabled: currentModal.aliasmodeEnabled,
             apiBase: currentModal.aliasmodeApiBase.trim(),
             closeOnSwitch: currentModal.aliasmodeCloseOnSwitch,
+            embedWindow: currentModal.aliasmodeEmbedWindow,
           });
         }
         if (saved && bridgeChanged) {

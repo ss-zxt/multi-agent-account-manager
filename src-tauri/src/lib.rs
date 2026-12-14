@@ -1,4 +1,5 @@
 mod aliasmode;
+mod aliasmode_embed;
 #[cfg(desktop)]
 mod browser_bridge;
 mod concat;
@@ -612,13 +613,54 @@ async fn aliasmode_update_settings(
   enabled: bool,
   api_base: String,
   close_on_switch: bool,
+  embed_window: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改 AliasMode 设置".to_string());
   }
   mgr
-    .aliasmode_update_settings(&app, enabled, &api_base, close_on_switch)
+    .aliasmode_update_settings(&app, enabled, &api_base, close_on_switch, embed_window)
     .await
+}
+
+#[tauri::command]
+async fn aliasmode_embed_state(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<aliasmode_embed::AliasmodeEmbedState, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查询 AliasMode 内嵌状态".to_string());
+  }
+  mgr.aliasmode_embed_state(&provider_id, &uuid).await
+}
+
+#[tauri::command]
+async fn aliasmode_embed_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<aliasmode_embed::AliasmodeEmbedState, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以内嵌 AliasMode 环境".to_string());
+  }
+  mgr.aliasmode_embed_account(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
+async fn aliasmode_popout_account(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<aliasmode_embed::AliasmodeEmbedState, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以弹出 AliasMode 环境".to_string());
+  }
+  mgr.aliasmode_popout_account(&provider_id, &uuid).await
 }
 
 #[tauri::command]
@@ -3083,6 +3125,7 @@ pub fn run() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),
             "tray_quit" => {
               QUIT_REQUESTED.store(true, Ordering::SeqCst);
+              aliasmode_embed::detach_all();
               app_handle.exit(0);
             }
             _ => {}
@@ -3166,6 +3209,9 @@ pub fn run() {
               if let Some(win) = app_for_resize.get_window("main") {
                 let _ = win.hide();
               }
+            } else {
+              // 真退出：内嵌环境窗口先脱离父窗口，避免被连带销毁。
+              aliasmode_embed::detach_all();
             }
           }
           _ => {}
@@ -3285,6 +3331,9 @@ pub fn run() {
       aliasmode_open_account,
       aliasmode_close_account,
       aliasmode_update_settings,
+      aliasmode_embed_state,
+      aliasmode_embed_account,
+      aliasmode_popout_account,
       send_direct_message,
       resolve_direct_approval,
       clear_direct_chat,
@@ -3402,6 +3451,8 @@ pub fn run() {
     .expect("error while building tauri application")
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
+        // 内嵌的环境窗口先脱离父窗口恢复独立窗口，避免随叠号销毁被连带关闭。
+        aliasmode_embed::detach_all();
         mihomo_sidecar::shutdown_all();
       }
       #[cfg(target_os = "macos")]

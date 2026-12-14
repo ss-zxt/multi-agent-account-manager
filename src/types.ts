@@ -299,6 +299,14 @@ export interface AppSettings {
   aliasmodeEnabled?: boolean;
   aliasmodeApiBase?: string;
   aliasmodeCloseOnSwitch?: boolean;
+  aliasmodeEmbedWindow?: boolean;
+}
+
+export interface AliasmodeEmbedState {
+  supported: boolean;
+  embedded: boolean;
+  poppedOut: boolean;
+  error: string | null;
 }
 
 export interface AliasmodeStatus {

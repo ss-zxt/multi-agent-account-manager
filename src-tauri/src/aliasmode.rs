@@ -4,7 +4,8 @@
 //! - 基址默认 `http://127.0.0.1:50400`，无鉴权，只允许回环地址。
 //! - 响应信封 `{ code, msg, data }`，`code: 0` 成功、`-1` 失败，看 code 不看 HTTP 状态。
 //! - `browser/start` 返回的 CDP / Playwright 地址等同环境完全控制权：
-//!   本模块直接丢弃，绝不写日志、绝不返回前端。
+//!   完整地址绝不写日志、绝不返回前端、绝不持久化。仅在内存里保留
+//!   debug port 数字与引擎类型，供内嵌显示定位环境窗口（见 aliasmode_embed）。
 
 use serde::Serialize;
 #[cfg(desktop)]
@@ -449,13 +450,87 @@ pub async fn list_profiles(api_base: &str) -> Result<Vec<AliasmodeProfile>, Stri
   Ok(profiles)
 }
 
-/// 启动环境。返回数据（含 CDP 地址）直接丢弃，不外传。
+/// 环境浏览器端点（仅内存）：debug port 供内嵌显示定位窗口，engine 区分 Firefox。
+/// CDP 完整地址不保存——端口数字本身不构成控制权凭据之外的信息，
+/// 且只在本进程内使用，绝不写日志/不回前端/不持久化。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileEndpoint {
+  pub debug_port: Option<u16>,
+  pub is_firefox: bool,
+}
+
+fn endpoint_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, ProfileEndpoint>> {
+  static CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, ProfileEndpoint>>,
+  > = std::sync::OnceLock::new();
+  CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn cached_endpoint(user_id: &str) -> Option<ProfileEndpoint> {
+  endpoint_cache()
+    .lock()
+    .unwrap_or_else(|err| err.into_inner())
+    .get(user_id.trim())
+    .copied()
+}
+
+fn remember_endpoint(user_id: &str, endpoint: ProfileEndpoint) {
+  endpoint_cache()
+    .lock()
+    .unwrap_or_else(|err| err.into_inner())
+    .insert(user_id.trim().to_string(), endpoint);
+}
+
+fn forget_endpoint(user_id: &str) {
+  endpoint_cache()
+    .lock()
+    .unwrap_or_else(|err| err.into_inner())
+    .remove(user_id.trim());
+}
+
+/// 从 start/active 返回的 data 解析端点：优先 data.debug_port（字符串或数字），
+/// 其次 ws.puppeteer 的端口；ws.playwright 存在或 engine=firefox 视为 Firefox（无 CDP）。
+/// 只提取端口数字，地址其余部分直接丢弃。纯函数，便于测试。
+fn parse_profile_endpoint(data: &serde_json::Value) -> ProfileEndpoint {
+  let ws = data.get("ws");
+  let is_firefox = data
+    .get("engine")
+    .and_then(|v| v.as_str())
+    .is_some_and(|s| s.eq_ignore_ascii_case("firefox"))
+    || ws
+      .and_then(|w| w.get("playwright"))
+      .and_then(|v| v.as_str())
+      .is_some_and(|s| !s.trim().is_empty());
+  let port_from_value = |value: Option<&serde_json::Value>| -> Option<u16> {
+    match value? {
+      serde_json::Value::Number(n) => n.as_u64().and_then(|p| u16::try_from(p).ok()),
+      serde_json::Value::String(s) => s.trim().parse::<u16>().ok(),
+      _ => None,
+    }
+    .filter(|p| *p > 0)
+  };
+  let debug_port = port_from_value(data.get("debug_port")).or_else(|| {
+    let puppeteer = ws
+      .and_then(|w| w.get("puppeteer"))
+      .and_then(|v| v.as_str())?;
+    url::Url::parse(puppeteer).ok()?.port()
+  });
+  ProfileEndpoint {
+    debug_port,
+    is_firefox,
+  }
+}
+
+/// 启动环境。返回数据只提取 debug port/引擎进内存缓存，CDP 地址丢弃不外传。
 pub async fn start_profile(api_base: &str, user_id: &str) -> Result<(), String> {
   let id = user_id.trim();
   if id.is_empty() {
     return Err("尚未绑定 AliasMode 环境".to_string());
   }
-  call_with_discovery(api_base, "/api/v1/browser/start", &[("user_id", id)]).await?;
+  let data =
+    call_with_discovery(api_base, "/api/v1/browser/start", &[("user_id", id)]).await?;
+  remember_endpoint(id, parse_profile_endpoint(&data));
   Ok(())
 }
 
@@ -465,23 +540,27 @@ pub async fn stop_profile(api_base: &str, user_id: &str) -> Result<(), String> {
   if id.is_empty() {
     return Err("尚未绑定 AliasMode 环境".to_string());
   }
-  call_with_discovery(api_base, "/api/v1/browser/stop", &[("user_id", id)]).await?;
+  let result = call_with_discovery(api_base, "/api/v1/browser/stop", &[("user_id", id)]).await;
+  forget_endpoint(id);
+  result?;
   Ok(())
 }
 
-/// 查询环境是否在运行。
+/// 查询环境是否在运行。运行中时顺带刷新端点缓存（active 返回 ws/debug 信息）。
 pub async fn is_active(api_base: &str, user_id: &str) -> Result<bool, String> {
   let id = user_id.trim();
   if id.is_empty() {
     return Ok(false);
   }
   let data = call_with_discovery(api_base, "/api/v1/browser/active", &[("user_id", id)]).await?;
-  Ok(
-    data
-      .get("status")
-      .and_then(|v| v.as_str())
-      .is_some_and(|s| s.eq_ignore_ascii_case("Active")),
-  )
+  let active = data
+    .get("status")
+    .and_then(|v| v.as_str())
+    .is_some_and(|s| s.eq_ignore_ascii_case("Active"));
+  if active {
+    remember_endpoint(id, parse_profile_endpoint(&data));
+  }
+  Ok(active)
 }
 
 // ---- 本机安装探测 / 自动拉起 / 一键下载安装 ----
@@ -976,6 +1055,38 @@ mod tests {
     assert_eq!(parse_runtime_descriptor_port(r#"{"port":"abc"}"#), None);
     assert_eq!(parse_runtime_descriptor_port("not json"), None);
     assert_eq!(parse_runtime_descriptor_port(""), None);
+  }
+
+  #[test]
+  fn profile_endpoint_parse() {
+    // Chromium start 返回：debug_port 字符串 + ws.puppeteer。
+    let data = serde_json::json!({
+      "ws": { "puppeteer": "ws://127.0.0.1:53211/devtools/browser/abc", "selenium": "" },
+      "debug_port": "53211"
+    });
+    assert_eq!(
+      parse_profile_endpoint(&data),
+      ProfileEndpoint { debug_port: Some(53211), is_firefox: false }
+    );
+    // 无 debug_port 时从 puppeteer 地址取端口。
+    let data = serde_json::json!({
+      "ws": { "puppeteer": "ws://127.0.0.1:9333/devtools/browser/abc" }
+    });
+    assert_eq!(parse_profile_endpoint(&data).debug_port, Some(9333));
+    // Firefox：ws.playwright + engine，无 CDP 端口。
+    let data = serde_json::json!({
+      "engine": "firefox",
+      "ws": { "playwright": "ws://127.0.0.1:4444/" }
+    });
+    assert_eq!(
+      parse_profile_endpoint(&data),
+      ProfileEndpoint { debug_port: None, is_firefox: true }
+    );
+    // 空数据不误报。
+    assert_eq!(
+      parse_profile_endpoint(&serde_json::json!({})),
+      ProfileEndpoint { debug_port: None, is_firefox: false }
+    );
   }
 
   #[test]

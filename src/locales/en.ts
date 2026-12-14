@@ -1498,4 +1498,12 @@ export const english = {
   "下载中... 安装包较大，可能要几分钟，请耐心等待": "Downloading... the installer is large and may take a few minutes",
   "正在检测本机 AliasMode...": "Detecting AliasMode on this computer...",
   "已下载 AliasMode {0} 并打开安装向导，请按向导完成安装。装完这里会自动检测连接。": "Downloaded AliasMode {0} and opened the installer. Finish the wizard; this page will auto-detect the connection.",
+  "内嵌显示环境窗口（Windows 实验：环境浏览器直接显示在叠号右侧，失败自动回退独立窗口）": "Embed profile window (Windows experimental: show the profile browser inside Diehao; falls back to a separate window on failure)",
+  "已内嵌显示": "Embedded",
+  "独立窗口中": "In separate window",
+  "内嵌失败，已回退独立窗口": "Embed failed, fell back to separate window",
+  "正在内嵌…": "Embedding…",
+  "弹出窗口": "Pop out",
+  "重新嵌入": "Re-embed",
+  "环境窗口内嵌后会显示在这里；没出现时点「重新嵌入」，或在独立窗口里继续使用。": "The profile window will appear here once embedded. If it doesn't, click Re-embed or keep using the separate window.",
 } as const;

@@ -598,6 +598,9 @@ pub struct AppSettings {
   pub aliasmode_api_base: String,
   #[serde(default)]
   pub aliasmode_close_on_switch: bool,
+  /// 环境窗口内嵌显示（仅 Windows，默认开，失败自动回退独立窗口）。
+  #[serde(default = "default_true")]
+  pub aliasmode_embed_window: bool,
 }
 
 impl Default for AppSettings {
@@ -632,6 +635,7 @@ impl Default for AppSettings {
       aliasmode_enabled: false,
       aliasmode_api_base: default_aliasmode_api_base(),
       aliasmode_close_on_switch: false,
+      aliasmode_embed_window: true,
     }
   }
 }
@@ -2175,6 +2179,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_bool())
     {
       settings.aliasmode_close_on_switch = close_on_switch;
+    }
+    if let Some(embed_window) = settings_obj
+      .get("aliasmodeEmbedWindow")
+      .or_else(|| settings_obj.get("aliasmode_embed_window"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.aliasmode_embed_window = embed_window;
     }
   }
 

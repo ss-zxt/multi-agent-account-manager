@@ -50,6 +50,9 @@ const LEFT_PANE_WIDTH: f64 = 340.0;
 const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 #[cfg(desktop)]
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
+/// AliasMode 内嵌时右侧顶部条高度（逻辑像素，与前端 .aliasmode-embed-bar 一致）。
+#[cfg(desktop)]
+const ALIASMODE_EMBED_BAR_HEIGHT: f64 = 46.0;
 #[cfg(desktop)]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 #[cfg(desktop)]
@@ -8027,6 +8030,106 @@ impl SessionManager {
         }
       }
     }
+
+    // AliasMode 内嵌窗口跟随布局：当前账号是环境账号且内嵌开启、非弹窗时，
+    // 把已收编的环境窗口定位到右侧区域（顶部条之下）；否则隐藏保活。
+    // resize/move/切账号/弹窗开关都走本函数，天然同步。
+    #[cfg(windows)]
+    {
+      let visible_profile = if locked.store.settings.aliasmode_embed_window
+        && !locked.modal_active
+      {
+        locked.active_slot.as_ref().and_then(|slot| {
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| {
+              a.provider_id == slot.account_key.provider_id
+                && a.uuid == slot.account_key.uuid
+            })
+            .filter(|a| a.aliasmode_enabled)
+            .and_then(|a| a.aliasmode_profile_id.clone())
+            .filter(|id| !id.trim().is_empty())
+        })
+      } else {
+        None
+      };
+      let bar_phys = ((ALIASMODE_EMBED_BAR_HEIGHT * zoom_y * scale).round().max(0.0) as u32)
+        .min(wv_height_phys);
+      let rect = crate::aliasmode_embed::EmbedRect {
+        x: left_phys as i32,
+        y: (top_phys + bar_phys) as i32,
+        width: right_phys as i32,
+        height: wv_height_phys.saturating_sub(bar_phys) as i32,
+      };
+      crate::aliasmode_embed::sync_layout(visible_profile.as_deref(), Some(rect));
+    }
+  }
+
+  /// 当前右侧内嵌区域（物理像素）与主窗口句柄原始值。非 Windows 返回 None。
+  #[cfg(desktop)]
+  fn aliasmode_embed_target(
+    app: &AppHandle,
+    locked: &InnerState,
+  ) -> Option<(isize, crate::aliasmode_embed::EmbedRect)> {
+    #[cfg(windows)]
+    {
+      let main_win = app.get_window("main")?;
+      if main_win.is_minimized().unwrap_or(false) {
+        return None;
+      }
+      let phys_size = main_win.inner_size().ok()?;
+      let scale = main_win.scale_factor().ok()?;
+      if phys_size.width == 0 || phys_size.height == 0 || scale <= 0.0 {
+        return None;
+      }
+      let (win_w, win_h) = (
+        (phys_size.width as f64) / scale,
+        (phys_size.height as f64) / scale,
+      );
+      let zoom_x = locked.desktop_css_zoom_x.clamp(0.5, 3.0);
+      let zoom_y = locked.desktop_css_zoom_y.clamp(0.5, 3.0);
+      let left_pane_w =
+        (locked.desktop_left_pane_width * zoom_x).clamp(0.0, (win_w - 240.0).max(0.0));
+      let top_offset_w =
+        (locked.desktop_top_offset * zoom_y).clamp(0.0, (win_h - 120.0).max(0.0));
+      let left_phys = ((left_pane_w * scale).round().max(0.0) as u32).min(phys_size.width);
+      let top_phys = ((top_offset_w * scale).round().max(0.0) as u32).min(phys_size.height);
+      let drawer_w = DESKTOP_RIGHT_DRAWER_WIDTH * zoom_x;
+      let drawer_open = locked.desktop_drawer_open && (win_w - left_pane_w) >= 620.0;
+      let drawer_phys = if drawer_open {
+        ((drawer_w * scale).round().max(0.0) as u32)
+          .min(phys_size.width.saturating_sub(left_phys))
+      } else {
+        0
+      };
+      let right_phys = phys_size
+        .width
+        .saturating_sub(left_phys)
+        .saturating_sub(drawer_phys);
+      let wv_height_phys = phys_size.height.saturating_sub(top_phys);
+      let bar_phys = ((ALIASMODE_EMBED_BAR_HEIGHT * zoom_y * scale).round().max(0.0) as u32)
+        .min(wv_height_phys);
+      if right_phys <= 1 || wv_height_phys <= bar_phys + 1 {
+        return None;
+      }
+      let parent_raw = main_win.hwnd().ok()?.0 as isize;
+      Some((
+        parent_raw,
+        crate::aliasmode_embed::EmbedRect {
+          x: left_phys as i32,
+          y: (top_phys + bar_phys) as i32,
+          width: right_phys as i32,
+          height: wv_height_phys.saturating_sub(bar_phys) as i32,
+        },
+      ))
+    }
+    #[cfg(not(windows))]
+    {
+      let _ = (app, locked);
+      None
+    }
   }
 
   #[cfg(desktop)]
@@ -13959,12 +14062,19 @@ impl SessionManager {
         .iter()
         .position(|a| a.provider_id == provider_id && a.uuid == uuid)
         .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+      let old_profile_id = locked.store.accounts[idx].aliasmode_profile_id.clone();
       let acc = &mut locked.store.accounts[idx];
       acc.aliasmode_enabled = enabled;
       if enabled {
-        acc.aliasmode_profile_id = clean_id;
+        acc.aliasmode_profile_id = clean_id.clone();
         acc.aliasmode_profile_name = clean_name;
         acc.lightweight_chat = false;
+      }
+      // 解绑或换绑其他环境：旧环境窗口脱离内嵌恢复独立窗口。
+      if let Some(old_id) = old_profile_id.filter(|id| !id.trim().is_empty()) {
+        if !enabled || clean_id.as_deref() != Some(old_id.as_str()) {
+          crate::aliasmode_embed::detach_and_forget(&old_id);
+        }
       }
       // 解绑时保留 profile_id/name，下次重新启用可直接恢复绑定。
       let alias = locked.store.accounts[idx].alias.clone();
@@ -14041,9 +14151,14 @@ impl SessionManager {
         return Err(err);
       }
     }
+    // 内嵌显示（Windows+设置开启）：失败不阻断，环境在独立窗口可用。
+    let embed_err = self.aliasmode_try_embed(app, &profile_id).await.err();
     let snap = {
       let mut locked = self.inner.lock().await;
-      locked.notice = Some(format!("已打开 AliasMode 环境「{env_name}」"));
+      locked.notice = Some(match embed_err {
+        Some(err) => err,
+        None => format!("已打开 AliasMode 环境「{env_name}」"),
+      });
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
@@ -14080,6 +14195,8 @@ impl SessionManager {
           .unwrap_or_else(|| "环境".to_string()),
       )
     };
+    // 关闭前先脱离内嵌父窗口，避免 teardown 时父子关系干扰/连带销毁。
+    crate::aliasmode_embed::detach_and_forget(&profile_id);
     crate::aliasmode::stop_profile(&api_base, &profile_id).await?;
     let snap = {
       let mut locked = self.inner.lock().await;
@@ -14090,13 +14207,163 @@ impl SessionManager {
     Ok(snap)
   }
 
-  /// 保存 AliasMode 全局设置（总开关 / 接口地址 / 切走关闭）。
+  /// 尝试把环境窗口内嵌进叠号右侧（仅 Windows 且设置开启时）。
+  /// 环境窗口可能比 start 返回晚出现，轮询重试约 6 秒；失败记错误供前端回退提示。
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  async fn aliasmode_try_embed(&self, app: &AppHandle, profile_id: &str) -> Result<(), String> {
+    if !crate::aliasmode_embed::supported() {
+      return Ok(());
+    }
+    let embed_enabled = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.aliasmode_embed_window
+    };
+    if !embed_enabled {
+      return Ok(());
+    }
+    if let Some(endpoint) = crate::aliasmode::cached_endpoint(profile_id) {
+      if endpoint.is_firefox {
+        let msg = "Firefox 环境不支持内嵌显示，已回退独立窗口".to_string();
+        crate::aliasmode_embed::set_error(profile_id, msg.clone());
+        return Err(msg);
+      }
+    }
+    let mut last_err = "还没找到环境浏览器窗口".to_string();
+    for attempt in 0..14 {
+      if attempt > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+      }
+      // 端点未知时探一次 active 刷新缓存（start 返回缺 debug_port 的兜底）。
+      if crate::aliasmode::cached_endpoint(profile_id).is_none() && attempt == 2 {
+        let api_base = self.aliasmode_api_base().await;
+        let _ = crate::aliasmode::is_active(&api_base, profile_id).await;
+        if let Some(endpoint) = crate::aliasmode::cached_endpoint(profile_id) {
+          if endpoint.is_firefox {
+            let msg = "Firefox 环境不支持内嵌显示，已回退独立窗口".to_string();
+            crate::aliasmode_embed::set_error(profile_id, msg.clone());
+            return Err(msg);
+          }
+        }
+      }
+      #[cfg(desktop)]
+      let target = {
+        let locked = self.inner.lock().await;
+        Self::aliasmode_embed_target(app, &locked)
+      };
+      #[cfg(not(desktop))]
+      let target: Option<(isize, crate::aliasmode_embed::EmbedRect)> = None;
+      let Some((parent_raw, rect)) = target else {
+        last_err = "叠号窗口不可用（最小化或尺寸异常），暂不能内嵌".to_string();
+        continue;
+      };
+      let debug_port =
+        crate::aliasmode::cached_endpoint(profile_id).and_then(|e| e.debug_port);
+      match crate::aliasmode_embed::embed_window(profile_id, debug_port, parent_raw, rect) {
+        Ok(()) => {
+          #[cfg(desktop)]
+          {
+            let locked = self.inner.lock().await;
+            Self::apply_desktop_layout_locked(app, &locked);
+          }
+          return Ok(());
+        }
+        Err(err) => last_err = err,
+      }
+    }
+    let msg = format!("内嵌显示失败：{last_err}。环境已在独立窗口打开，可点「重新嵌入」重试");
+    crate::aliasmode_embed::set_error(profile_id, msg.clone());
+    Err(msg)
+  }
+
+  fn aliasmode_profile_of_account(
+    locked: &InnerState,
+    provider_id: &ProviderId,
+    uuid: &str,
+  ) -> Result<String, String> {
+    let acc = locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| &a.provider_id == provider_id && a.uuid == uuid)
+      .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+    acc
+      .aliasmode_profile_id
+      .clone()
+      .filter(|id| !id.trim().is_empty())
+      .ok_or_else(|| "该账号尚未绑定 AliasMode 环境".to_string())
+  }
+
+  /// 查询账号绑定环境的内嵌状态（前端顶部条/回退提示用）。
+  pub async fn aliasmode_embed_state(
+    &self,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<crate::aliasmode_embed::AliasmodeEmbedState, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let profile_id = {
+      let locked = self.inner.lock().await;
+      Self::aliasmode_profile_of_account(&locked, &provider_id, &uuid)?
+    };
+    Ok(crate::aliasmode_embed::state_for(&profile_id))
+  }
+
+  /// 手动重新嵌入（顶部条「重新嵌入」按钮）：确保环境已启动后收编窗口。
+  pub async fn aliasmode_embed_account(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<crate::aliasmode_embed::AliasmodeEmbedState, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let (api_base, profile_id) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.aliasmode_api_base.clone(),
+        Self::aliasmode_profile_of_account(&locked, &provider_id, &uuid)?,
+      )
+    };
+    if !crate::aliasmode_embed::supported() {
+      return Err("内嵌显示仅支持 Windows".to_string());
+    }
+    crate::aliasmode_embed::clear_error(&profile_id);
+    if let Err(err) = crate::aliasmode::start_profile(&api_base, &profile_id).await {
+      let ensured = crate::aliasmode::ensure_running(&api_base).await;
+      if ensured.connected {
+        crate::aliasmode::start_profile(&api_base, &profile_id).await?;
+      } else {
+        return Err(err);
+      }
+    }
+    self.aliasmode_try_embed(app, &profile_id).await?;
+    Ok(crate::aliasmode_embed::state_for(&profile_id))
+  }
+
+  /// 弹出为独立窗口（顶部条「弹出窗口」按钮），环境继续运行。
+  pub async fn aliasmode_popout_account(
+    &self,
+    raw_provider: &str,
+    raw_uuid: &str,
+  ) -> Result<crate::aliasmode_embed::AliasmodeEmbedState, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let profile_id = {
+      let locked = self.inner.lock().await;
+      Self::aliasmode_profile_of_account(&locked, &provider_id, &uuid)?
+    };
+    crate::aliasmode_embed::popout(&profile_id)?;
+    Ok(crate::aliasmode_embed::state_for(&profile_id))
+  }
+
+  /// 保存 AliasMode 全局设置（总开关 / 接口地址 / 切走关闭 / 内嵌显示）。
   pub async fn aliasmode_update_settings(
     self: &Arc<Self>,
     app: &AppHandle,
     enabled: bool,
     api_base: &str,
     close_on_switch: bool,
+    embed_window: bool,
   ) -> Result<ManagerSnapshot, String> {
     let clean_base = crate::aliasmode::normalize_api_base(api_base)?;
     let snap = {
@@ -14105,6 +14372,7 @@ impl SessionManager {
       locked.store.settings.aliasmode_enabled = enabled;
       locked.store.settings.aliasmode_api_base = clean_base;
       locked.store.settings.aliasmode_close_on_switch = close_on_switch;
+      locked.store.settings.aliasmode_embed_window = embed_window;
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.settings = previous;
         return Err(err);
@@ -14118,6 +14386,36 @@ impl SessionManager {
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
+    if !enabled || !embed_window {
+      // 关总开关/关内嵌：已收编窗口全部弹出恢复独立窗口。
+      crate::aliasmode_embed::detach_all();
+    } else {
+      // 开内嵌：当前账号是环境账号则后台启动并收编。
+      let active_profile = {
+        let locked = self.inner.lock().await;
+        locked.active_slot.as_ref().and_then(|slot| {
+          Self::aliasmode_profile_of_account(
+            &locked,
+            &slot.account_key.provider_id,
+            &slot.account_key.uuid,
+          )
+          .ok()
+        })
+      };
+      if let Some(profile_id) = active_profile {
+        let mgr = Arc::clone(self);
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn(async move {
+          let api_base = mgr.aliasmode_api_base().await;
+          if crate::aliasmode::start_profile(&api_base, &profile_id)
+            .await
+            .is_ok()
+          {
+            let _ = mgr.aliasmode_try_embed(&app_bg, &profile_id).await;
+          }
+        });
+      }
+    }
     Ok(snap)
   }
 
@@ -14149,6 +14447,7 @@ impl SessionManager {
     tauri::async_runtime::spawn(async move {
       let api_base = mgr.aliasmode_api_base().await;
       if let Some(id) = stop_id {
+        crate::aliasmode_embed::detach_and_forget(&id);
         let _ = crate::aliasmode::stop_profile(&api_base, &id).await;
       }
       if let Some(id) = target_profile_id {
@@ -14164,13 +14463,27 @@ impl SessionManager {
             }
           }
         };
-        if let Err(err) = start_result {
-          let snap = {
-            let mut locked = mgr.inner.lock().await;
-            locked.notice = Some(format!("AliasMode 环境启动失败：{err}"));
-            Self::snapshot_from_locked(&locked)
-          };
-          mgr.emit_snapshot(&app_bg, &snap);
+        match start_result {
+          Ok(()) => {
+            // 内嵌显示：切回保活环境时窗口已收编则布局同步显示，
+            // 未收编（首次/曾弹出后重启等）在此收编。失败只提示不阻断。
+            if let Err(err) = mgr.aliasmode_try_embed(&app_bg, &id).await {
+              let snap = {
+                let mut locked = mgr.inner.lock().await;
+                locked.notice = Some(err);
+                Self::snapshot_from_locked(&locked)
+              };
+              mgr.emit_snapshot(&app_bg, &snap);
+            }
+          }
+          Err(err) => {
+            let snap = {
+              let mut locked = mgr.inner.lock().await;
+              locked.notice = Some(format!("AliasMode 环境启动失败：{err}"));
+              Self::snapshot_from_locked(&locked)
+            };
+            mgr.emit_snapshot(&app_bg, &snap);
+          }
         }
       }
     });

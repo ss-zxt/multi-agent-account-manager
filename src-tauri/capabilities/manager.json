@@ -166,6 +166,9 @@
     "allow-aliasmode-open-account",
     "allow-aliasmode-close-account",
     "allow-aliasmode-update-settings",
+    "allow-aliasmode-embed-state",
+    "allow-aliasmode-embed-account",
+    "allow-aliasmode-popout-account",
     "allow-concat-status",
     "allow-concat-open",
     "allow-concat-connect"
