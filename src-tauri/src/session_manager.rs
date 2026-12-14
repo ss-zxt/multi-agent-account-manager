@@ -5990,6 +5990,8 @@ pub struct SessionManager {
   #[cfg(desktop)]
   local_mcp: Arc<crate::mcp_bridge::LocalMcpServerRuntime>,
   #[cfg(desktop)]
+  web_console: Arc<crate::web_console::WebConsoleRuntime>,
+  #[cfg(desktop)]
   im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   inner: Mutex<InnerState>,
@@ -6041,6 +6043,9 @@ impl SessionManager {
     let local_mcp =
       crate::mcp_bridge::LocalMcpServerRuntime::new(loaded.store.settings.local_mcp.clone());
     #[cfg(desktop)]
+    let web_console =
+      crate::web_console::WebConsoleRuntime::new(loaded.store.settings.web_console.clone());
+    #[cfg(desktop)]
     let im_channels = crate::im_channel::ImChannelRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
 
@@ -6089,6 +6094,8 @@ impl SessionManager {
       browser_bridge,
       #[cfg(desktop)]
       local_mcp,
+      #[cfg(desktop)]
+      web_console,
       #[cfg(desktop)]
       im_channels,
       self_hosted_rt,
@@ -7270,6 +7277,24 @@ impl SessionManager {
             .local_mcp
             .sync_with_config(Arc::clone(self), local_mcp_cfg)
             .await;
+        }
+      }
+      {
+        let web_console_cfg = {
+          let locked = self.inner.lock().await;
+          locked.store.settings.web_console.clone()
+        };
+        if web_console_cfg.enabled {
+          let effective = self
+            .web_console
+            .sync_with_config(app.clone(), Arc::clone(self), web_console_cfg)
+            .await;
+          // 令牌首次生成时持久化，避免每次启动变化。
+          let mut locked = self.inner.lock().await;
+          if locked.store.settings.web_console.token != effective.token {
+            locked.store.settings.web_console = effective;
+            let _ = save_store_atomic(&locked.store_path, &locked.store);
+          }
         }
       }
       {
@@ -28353,6 +28378,232 @@ impl SessionManager {
       .sync_with_config(Arc::clone(self), next_cfg)
       .await;
     Ok((snap, self.local_mcp.status()))
+  }
+
+  #[cfg(desktop)]
+  pub fn get_web_console_status(&self) -> crate::storage::WebConsoleStatus {
+    self.web_console.status()
+  }
+
+  /// 保存网页控制台设置（开关/端口/重置令牌）并即时启停服务。
+  #[cfg(desktop)]
+  pub async fn update_web_console(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    enabled: bool,
+    port: u16,
+    regenerate_token: bool,
+  ) -> Result<(ManagerSnapshot, crate::storage::WebConsoleStatus), String> {
+    if port < 1024 {
+      return Err("端口号须在 1024 ~ 65535 之间".to_string());
+    }
+    let next_cfg = {
+      let locked = self.inner.lock().await;
+      let mut cfg = locked.store.settings.web_console.clone();
+      cfg.enabled = enabled;
+      cfg.port = port;
+      if regenerate_token {
+        cfg.token = crate::browser_bridge::generate_bridge_token();
+      }
+      cfg
+    };
+    let effective = self
+      .web_console
+      .sync_with_config(app.clone(), Arc::clone(self), next_cfg)
+      .await;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.web_console = effective;
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok((snap, self.web_console.status()))
+  }
+
+  // ---- 本机网页控制台数据（只读为主，不回任何凭据） ----
+
+  #[cfg(desktop)]
+  pub async fn web_console_overview(&self) -> serde_json::Value {
+    let account_count = {
+      let locked = self.inner.lock().await;
+      locked.store.accounts.len()
+    };
+    let status = self.aliasmode_status().await;
+    serde_json::json!({
+      "version": env!("CARGO_PKG_VERSION"),
+      "accountCount": account_count,
+      "aliasmode": {
+        "connected": status.connected,
+        "profileCount": status.profile_count,
+        "message": status.message,
+        "installed": status.installed,
+        "resolvedApiBase": status.resolved_api_base,
+        "apiBaseAutoDiscovered": status.api_base_auto_discovered,
+      },
+    })
+  }
+
+  #[cfg(desktop)]
+  pub async fn web_console_accounts(&self) -> serde_json::Value {
+    let accounts = {
+      let locked = self.inner.lock().await;
+      locked.store.accounts.clone()
+    };
+    // 环境运行状态：AliasMode 连不上时为 null，不阻断列表。
+    // 直连查询不自动拉起 AliasMode：控制台看列表不应有启动副作用。
+    let api_base = self.aliasmode_api_base().await;
+    let active_map: std::collections::HashMap<String, bool> =
+      match crate::aliasmode::list_profiles(&api_base).await {
+        Ok(list) => list.into_iter().map(|p| (p.user_id, p.active)).collect(),
+        Err(_) => std::collections::HashMap::new(),
+      };
+    let items: Vec<serde_json::Value> = accounts
+      .iter()
+      .map(|acc| {
+        let profile_id = acc
+          .aliasmode_profile_id
+          .as_deref()
+          .map(str::trim)
+          .filter(|id| !id.is_empty());
+        let run_mode = if acc.aliasmode_enabled && profile_id.is_some() {
+          "aliasmode"
+        } else if acc.lightweight_chat {
+          "lightweight"
+        } else {
+          "web"
+        };
+        serde_json::json!({
+          "id": format!("{}:{}", acc.provider_id.as_str(), acc.uuid),
+          "alias": acc.alias,
+          "provider": acc.provider_id.as_str(),
+          "runMode": run_mode,
+          "authState": match acc.auth_state {
+            AuthState::Authenticated => "authenticated",
+            AuthState::LoggedOut => "loggedOut",
+            AuthState::Unknown => "unknown",
+          },
+          "aliasmodeProfileId": profile_id,
+          "aliasmodeProfileName": acc.aliasmode_profile_name,
+          "profileActive": profile_id.and_then(|id| active_map.get(id).copied()),
+        })
+      })
+      .collect();
+    serde_json::json!({ "accounts": items })
+  }
+
+  #[cfg(desktop)]
+  pub async fn web_console_profiles(&self) -> Result<serde_json::Value, String> {
+    let bound: std::collections::HashMap<String, String> = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .filter(|a| a.aliasmode_enabled)
+        .filter_map(|a| {
+          a.aliasmode_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| (id.to_string(), a.alias.clone()))
+        })
+        .collect()
+    };
+    let api_base = self.aliasmode_api_base().await;
+    match crate::aliasmode::list_profiles(&api_base).await {
+      Ok(list) => Ok(serde_json::json!({
+        "profiles": list.iter().map(|p| serde_json::json!({
+          "userId": p.user_id,
+          "name": p.name,
+          "groupId": p.group_id,
+          "active": p.active,
+          "boundAccount": bound.get(&p.user_id),
+        })).collect::<Vec<_>>(),
+      })),
+      Err(err) => Ok(serde_json::json!({ "profiles": [], "error": err })),
+    }
+  }
+
+  #[cfg(desktop)]
+  pub async fn web_console_proxy(&self) -> serde_json::Value {
+    let pools = {
+      let locked = self.inner.lock().await;
+      locked.store.proxy_pools.clone()
+    };
+    // 无延迟缓存源（延迟是前端即时测的），delayMs 恒 null，页面显示「延迟未测」。
+    serde_json::json!({
+      "pools": pools.iter().map(|pool| serde_json::json!({
+        "id": pool.id,
+        "name": pool.name,
+        "nodes": pool.subscription_nodes.iter().map(|n| serde_json::json!({
+          "id": n.id,
+          "name": n.name,
+          "protocol": n.protocol,
+          "enabled": n.enabled,
+          "delayMs": serde_json::Value::Null,
+        })).collect::<Vec<_>>(),
+      })).collect::<Vec<_>>(),
+    })
+  }
+
+  #[cfg(desktop)]
+  pub async fn web_console_profile_start(&self, profile_id: &str) -> Result<(), String> {
+    let api_base = self.aliasmode_api_base().await;
+    match crate::aliasmode::start_profile(&api_base, profile_id).await {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        let ensured = crate::aliasmode::ensure_running(&api_base).await;
+        if ensured.connected {
+          crate::aliasmode::start_profile(&api_base, profile_id).await
+        } else {
+          Err(err)
+        }
+      }
+    }
+  }
+
+  #[cfg(desktop)]
+  pub async fn web_console_profile_stop(&self, profile_id: &str) -> Result<(), String> {
+    crate::aliasmode_embed::detach_and_forget(profile_id);
+    let api_base = self.aliasmode_api_base().await;
+    crate::aliasmode::stop_profile(&api_base, profile_id).await
+  }
+
+  /// 控制台按账号记录的代理配置做 IP 质量检测（复用 proxy_ip_quality 出口解析）。
+  #[cfg(desktop)]
+  pub async fn web_console_ip_quality(
+    &self,
+    app: &AppHandle,
+    account_id: &str,
+  ) -> Result<serde_json::Value, String> {
+    let (provider, uuid) = account_id
+      .split_once(':')
+      .ok_or_else(|| "无效的账号标识".to_string())?;
+    let acc = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.as_str() == provider && a.uuid == uuid)
+        .cloned()
+        .ok_or_else(|| "未找到对应的账号记录".to_string())?
+    };
+    let quality = self
+      .proxy_ip_quality(
+        app,
+        provider,
+        acc.proxy_url.as_deref().unwrap_or(""),
+        Some(&acc.uuid),
+        acc.proxy_pool_id.as_deref(),
+        acc.proxy_pool_node_id.as_deref(),
+        Some(acc.proxy_via_relay),
+        None,
+      )
+      .await?;
+    serde_json::to_value(&quality).map_err(|e| e.to_string())
   }
 
   #[cfg(desktop)]

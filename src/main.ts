@@ -66,6 +66,7 @@ import type {
   NotificationClickTarget,
   PromptTemplate,
   LocalMcpStatus,
+  WebConsoleStatus,
   McpServerConfig,
   McpToolTestResult,
   McpTransportKind,
@@ -439,6 +440,11 @@ type ModalMode =
       aliasmodeEmbedWindow: boolean;
       aliasmodeStatus?: AliasmodeStatus | null;
       aliasmodeChecking?: boolean;
+      webConsoleEnabled: boolean;
+      webConsolePort: number;
+      webConsoleStatus?: WebConsoleStatus | null;
+      webConsoleSaving?: boolean;
+      webConsoleMessage?: string;
       aliasmodeDownloading?: boolean;
       aliasmodeInstallMessage?: string;
       error?: string;
@@ -6698,6 +6704,33 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               : `<div class="modal-hint">${tHtml("正在检测本机 AliasMode...")}</div>`}
         ${modal.aliasmodeInstallMessage ? `<div class="modal-hint">${escapeHtml(modal.aliasmodeInstallMessage)}</div>` : ""}
         ${modal.aliasmodeStatus && !modal.aliasmodeStatus.connected && modal.aliasmodeStatus.installed ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(modal.aliasmodeStatus.message))}</div>` : ""}
+      </div>
+      <div class="setting-field web-console-settings-card">
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("本机网页控制台（浏览器打开看账号/环境/代理状态）")}</span>
+          <span class="shortcut-status-pill ${modal.webConsoleStatus?.running ? "ok" : modal.webConsoleStatus?.lastError ? "err" : ""}">${escapeHtml(modal.webConsoleStatus?.running ? t("运行中 · {0}", modal.webConsoleStatus.url) : modal.webConsoleStatus?.lastError ? t("启动失败") : t("未启用"))}</span>
+        </div>
+        <label class="setting-row" for="modal-web-console-enabled-checkbox">
+          <span class="setting-label">${tHtml("启用本机网页控制台（仅 127.0.0.1，带访问令牌）")}</span>
+          <input id="modal-web-console-enabled-checkbox" class="setting-checkbox" type="checkbox" ${modal.webConsoleEnabled ? "checked" : ""} ${saving || modal.webConsoleSaving ? "disabled" : ""} />
+        </label>
+        <div class="setting-field-head">
+          <label class="modal-desc" for="modal-web-console-port-input">${tHtml("本地端口（1024–65535）")}</label>
+        </div>
+        <input id="modal-web-console-port-input" class="modal-input" type="number" min="1024" max="65535" value="${escapeHtml(String(modal.webConsolePort))}" ${saving || modal.webConsoleSaving ? "disabled" : ""} />
+        <div class="setting-field-head">
+          <label class="modal-desc" for="modal-web-console-token-input">${tHtml("访问令牌（打开控制台时自动带入，勿外发）")}</label>
+        </div>
+        <input id="modal-web-console-token-input" class="modal-input" readonly value="${escapeHtml(modal.webConsoleStatus?.token || "")}" placeholder="${tHtml("启用后自动生成")}" autocomplete="off" spellcheck="false" />
+        <div class="mcp-btn-row">
+          <button id="modal-web-console-apply-btn" class="btn mini-test-btn" type="button" ${saving || modal.webConsoleSaving ? "disabled" : ""}>${modal.webConsoleSaving ? t("应用中...") : t("应用并启停")}</button>
+          <button id="modal-web-console-open-btn" class="btn mini-test-btn" type="button" ${saving || modal.webConsoleSaving || !modal.webConsoleStatus?.running ? "disabled" : ""}>${tHtml("在浏览器打开")}</button>
+          <button id="modal-web-console-copy-token-btn" class="btn mini-test-btn" type="button" ${saving || !modal.webConsoleStatus?.token ? "disabled" : ""}>${tHtml("复制令牌")}</button>
+          <button id="modal-web-console-reset-token-btn" class="btn mini-test-btn" type="button" ${saving || modal.webConsoleSaving ? "disabled" : ""}>${tHtml("重置令牌")}</button>
+        </div>
+        <div class="modal-hint">${tHtml("谷歌浏览器打开 http://127.0.0.1:{0}/#overview 即可（点「在浏览器打开」自动带令牌）。只监听本机，不对局域网开放；改开关/端口点「应用并启停」或保存设置即时生效。", String(modal.webConsolePort))}</div>
+        ${modal.webConsoleStatus?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(modal.webConsoleStatus.lastError)}</div>` : ""}
+        ${modal.webConsoleMessage ? `<div class="modal-hint">${escapeHtml(modal.webConsoleMessage)}</div>` : ""}
       </div>
       <div class="setting-field bridge-settings-card">
         <div class="setting-field-head">
@@ -15215,6 +15248,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       aliasmodeEmbedWindow: state.settings.aliasmodeEmbedWindow !== false,
       aliasmodeStatus: null,
       aliasmodeChecking: false,
+      webConsoleEnabled: Boolean(state.settings.webConsole?.enabled),
+      webConsolePort: state.settings.webConsole?.port && state.settings.webConsole.port >= 1024 ? state.settings.webConsole.port : 18080,
+      webConsoleStatus: null,
+      webConsoleSaving: false,
+      webConsoleMessage: undefined,
       aliasmodeDownloading: false,
       aliasmodeInstallMessage: undefined,
     };
@@ -15237,6 +15275,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         })
         .catch(() => {});
       startImStatusPolling(openingModal);
+      invoke<WebConsoleStatus>("get_web_console_status")
+        .then((st) => {
+          if (modal === openingModal && modal.kind === "settings") {
+            modal.webConsoleStatus = st;
+            modal.webConsoleEnabled = st.enabled;
+            modal.webConsolePort = st.port;
+            render();
+          }
+        })
+        .catch(() => {});
       openingModal.aliasmodeChecking = true;
       // 已启用 AliasMode 时打开设置页自动拉起（未启用只检测，不打扰）。
       invoke<AliasmodeStatus>(openingModal.aliasmodeEnabled ? "aliasmode_ensure_running" : "aliasmode_status")
@@ -18596,6 +18644,64 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.aliasmodeApiBase = (ev.currentTarget as HTMLInputElement).value;
     }
   });
+  document.querySelector<HTMLInputElement>("#modal-web-console-enabled-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.webConsoleEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-web-console-port-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      const val = Number((ev.currentTarget as HTMLInputElement).value);
+      if (Number.isFinite(val)) modal.webConsolePort = Math.round(val);
+    }
+  });
+  const applyWebConsole = async (regenerateToken: boolean) => {
+    if (modal.kind !== "settings" || modal.saving || modal.webConsoleSaving) return;
+    const currentModal = modal;
+    currentModal.webConsoleSaving = true;
+    currentModal.webConsoleMessage = undefined;
+    render();
+    try {
+      const st = await invoke<WebConsoleStatus>("update_web_console", {
+        enabled: currentModal.webConsoleEnabled,
+        port: Math.max(1024, Math.min(65535, currentModal.webConsolePort || 18080)),
+        regenerateToken,
+      });
+      if (modal === currentModal) {
+        currentModal.webConsoleStatus = st;
+        currentModal.webConsoleEnabled = st.enabled;
+        currentModal.webConsolePort = st.port;
+        currentModal.webConsoleMessage = st.running
+          ? t("网页控制台已启动：{0}", st.url)
+          : st.lastError || t("网页控制台已关闭");
+      }
+    } catch (err) {
+      if (modal === currentModal) currentModal.webConsoleMessage = String(err);
+    } finally {
+      currentModal.webConsoleSaving = false;
+      if (modal === currentModal) render();
+    }
+  };
+  document.querySelector("#modal-web-console-apply-btn")?.addEventListener("click", () => {
+    void applyWebConsole(false);
+  });
+  document.querySelector("#modal-web-console-reset-token-btn")?.addEventListener("click", () => {
+    void applyWebConsole(true);
+  });
+  document.querySelector("#modal-web-console-open-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || !modal.webConsoleStatus?.running) return;
+    const st = modal.webConsoleStatus;
+    const url = `http://127.0.0.1:${st.port}/?token=${encodeURIComponent(st.token)}#overview`;
+    await invoke("open_external_url", { url }).catch(() => {});
+  });
+  document.querySelector("#modal-web-console-copy-token-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || !modal.webConsoleStatus?.token) return;
+    await navigator.clipboard.writeText(modal.webConsoleStatus.token).catch(() => {});
+    if (modal.kind === "settings") {
+      modal.webConsoleMessage = t("令牌已复制");
+      render();
+    }
+  });
   document.querySelector("#modal-aliasmode-check-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "settings" || modal.saving || modal.aliasmodeChecking) return;
     const currentModal = modal;
@@ -20576,6 +20682,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             closeOnSwitch: currentModal.aliasmodeCloseOnSwitch,
             embedWindow: currentModal.aliasmodeEmbedWindow,
           });
+        }
+        if (
+          saved &&
+          !isMobilePlatform(state.platform) &&
+          (Boolean(snapshot?.settings.webConsole?.enabled) !== currentModal.webConsoleEnabled ||
+            (snapshot?.settings.webConsole?.port ?? 18080) !== currentModal.webConsolePort)
+        ) {
+          try {
+            const st = await invoke<WebConsoleStatus>("update_web_console", {
+              enabled: currentModal.webConsoleEnabled,
+              port: Math.max(1024, Math.min(65535, currentModal.webConsolePort || 18080)),
+              regenerateToken: false,
+            });
+            currentModal.webConsoleStatus = st;
+          } catch (wcErr) {
+            currentModal.error = String(wcErr);
+            saved = false;
+          }
         }
         if (saved && bridgeChanged) {
           try {

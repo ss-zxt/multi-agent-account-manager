@@ -154,6 +154,8 @@
     "allow-resolve-desktop-approval",
     "allow-get-local-mcp-status",
     "allow-update-local-mcp-server",
+    "allow-get-web-console-status",
+    "allow-update-web-console",
     "allow-upsert-mcp-server",
     "allow-delete-mcp-server",
     "allow-test-mcp-server",

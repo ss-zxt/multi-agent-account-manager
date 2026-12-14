@@ -253,6 +253,22 @@ export interface LocalMcpStatus {
   lastError?: string | null;
 }
 
+export interface WebConsoleConfig {
+  enabled: boolean;
+  port: number;
+  token?: string;
+}
+
+export interface WebConsoleStatus {
+  supported: boolean;
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  token: string;
+  url: string;
+  lastError?: string | null;
+}
+
 export interface McpDiscoveredToolInfo {
   name: string;
   description: string;
@@ -300,6 +316,7 @@ export interface AppSettings {
   aliasmodeApiBase?: string;
   aliasmodeCloseOnSwitch?: boolean;
   aliasmodeEmbedWindow?: boolean;
+  webConsole?: WebConsoleConfig;
 }
 
 export interface AliasmodeEmbedState {

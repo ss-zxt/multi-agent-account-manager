@@ -521,6 +521,46 @@ pub struct LocalMcpStatus {
   pub last_error: Option<String>,
 }
 
+pub fn default_web_console_port() -> u16 {
+  18080
+}
+
+/// 本机网页控制台配置：仅监听 127.0.0.1，令牌本机生成持久化，同步导出时清除。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebConsoleConfig {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default = "default_web_console_port")]
+  pub port: u16,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub token: String,
+}
+
+impl Default for WebConsoleConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      port: default_web_console_port(),
+      token: String::new(),
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebConsoleStatus {
+  pub supported: bool,
+  pub enabled: bool,
+  pub running: bool,
+  pub port: u16,
+  pub token: String,
+  /// 不带令牌的控制台地址（http://127.0.0.1:<port>/#overview）。
+  pub url: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpDiscoveredToolInfo {
@@ -601,6 +641,8 @@ pub struct AppSettings {
   /// 环境窗口内嵌显示（仅 Windows，默认开，失败自动回退独立窗口）。
   #[serde(default = "default_true")]
   pub aliasmode_embed_window: bool,
+  #[serde(default)]
+  pub web_console: WebConsoleConfig,
 }
 
 impl Default for AppSettings {
@@ -636,6 +678,7 @@ impl Default for AppSettings {
       aliasmode_api_base: default_aliasmode_api_base(),
       aliasmode_close_on_switch: false,
       aliasmode_embed_window: true,
+      web_console: WebConsoleConfig::default(),
     }
   }
 }
@@ -2186,6 +2229,18 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_bool())
     {
       settings.aliasmode_embed_window = embed_window;
+    }
+    if let Some(wc_val) = settings_obj
+      .get("webConsole")
+      .or_else(|| settings_obj.get("web_console"))
+    {
+      if let Ok(mut parsed_wc) = serde_json::from_value::<WebConsoleConfig>(wc_val.clone()) {
+        if parsed_wc.port < 1024 {
+          parsed_wc.port = default_web_console_port();
+        }
+        parsed_wc.token = parsed_wc.token.trim().to_string();
+        settings.web_console = parsed_wc;
+      }
     }
   }
 

@@ -146,6 +146,8 @@ const APP_COMMANDS: &[&str] = &[
   "resolve_desktop_approval",
   "get_local_mcp_status",
   "update_local_mcp_server",
+  "get_web_console_status",
+  "update_web_console",
   "upsert_mcp_server",
   "delete_mcp_server",
   "test_mcp_server",

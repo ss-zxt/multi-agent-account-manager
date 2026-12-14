@@ -27,6 +27,7 @@ mod site_adapters;
 mod storage;
 mod sync_bundle;
 mod updater;
+mod web_console;
 
 use platform::{ProxyIpQuality, ProxyTestResult};
 use session_manager::{
@@ -38,7 +39,7 @@ use storage::{
   AccountKey, BrowserBridgeStatus, ComputerUseSettings, ExternalAgentKind, GroupMemberRole,
   GroupSharedSkill, GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus,
   ImWechatQrPollResult, ImWechatQrStartResult, LocalMcpStatus, McpServerConfig, McpToolTestResult,
-  SubscriptionNode,
+  SubscriptionNode, WebConsoleStatus,
 };
 use sync_bundle::{
   CloudSyncConfigQrResult, CloudSyncPushResult, CloudSyncRequestConfig, CloudSyncTestResult,
@@ -1798,6 +1799,59 @@ async fn update_local_mcp_server(
 }
 
 #[tauri::command]
+async fn get_web_console_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<WebConsoleStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看网页控制台状态".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    Ok(mgr.get_web_console_status())
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = mgr;
+    Ok(WebConsoleStatus {
+      supported: false,
+      enabled: false,
+      running: false,
+      port: storage::default_web_console_port(),
+      token: String::new(),
+      url: String::new(),
+      last_error: None,
+    })
+  }
+}
+
+#[tauri::command]
+async fn update_web_console(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+  port: u16,
+  regenerate_token: Option<bool>,
+) -> Result<WebConsoleStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以配置网页控制台".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    let (_snap, status) = mgr
+      .update_web_console(&app, enabled, port, regenerate_token.unwrap_or(false))
+      .await?;
+    Ok(status)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, enabled, port, regenerate_token);
+    Err("网页控制台仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
 async fn upsert_mcp_server(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3403,6 +3457,8 @@ pub fn run() {
       resolve_desktop_approval,
       get_local_mcp_status,
       update_local_mcp_server,
+      get_web_console_status,
+      update_web_console,
       upsert_mcp_server,
       delete_mcp_server,
       test_mcp_server,
