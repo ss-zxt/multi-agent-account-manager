@@ -4616,7 +4616,7 @@ pub(crate) async fn web_invoke_dispatch(
       let api_key = web_arg_str(args, "apiKey")?;
       let model = web_arg_str(args, "model")?;
       let command = web_arg_str(args, "command")?;
-      let args: Vec<String> = web_arg_de(args, "args")?;
+      let cli_args: Vec<String> = web_arg_de(args, "args")?;
       let workdir = web_arg_opt_str(args, "workdir");
       let provider_preset = web_arg_opt_str(args, "providerPreset");
       let supports_vision = web_arg_opt_bool(args, "supportsVision");
@@ -4631,7 +4631,7 @@ pub(crate) async fn web_invoke_dispatch(
             api_key,
             model,
             command,
-            args,
+            cli_args,
             workdir,
             provider_preset,
             supports_vision,
