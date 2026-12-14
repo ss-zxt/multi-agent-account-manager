@@ -373,16 +373,17 @@ async fn serve_frontend_asset(
   if rel.contains("..") {
     return false;
   }
-  let resolver = app.asset_resolver();
-  let asset = resolver
-    .get(rel.to_string())
-    .or_else(|| {
+  // resolver 只在同步段使用，await 前释放，避免跨 await 持有。
+  let asset = {
+    let resolver = app.asset_resolver();
+    resolver.get(rel.to_string()).or_else(|| {
       if rel.contains('.') {
         None
       } else {
         resolver.get("index.html".to_string())
       }
-    });
+    })
+  };
   match asset {
     Some(asset) => {
       let mime = if asset.mime_type.is_empty() {
@@ -475,7 +476,13 @@ async fn handle_http(
       if cmd.is_empty() {
         Err("invoke 缺少 cmd".to_string())
       } else {
-        let r = crate::web_invoke_dispatch(&app, &mgr, &cmd, &args).await;
+        // 必须装箱擦除类型：dispatch 的 update_web_console 臂会经
+        // sync_with_config 再 spawn 出 handle_http，future 类型成环，
+        // 直接 await 会让 rustc 无法证明 spawn 的 future 是 Send。
+        let dispatch_fut: std::pin::Pin<
+          Box<dyn std::future::Future<Output = Result<Value, String>> + Send + '_>,
+        > = Box::pin(crate::web_invoke_dispatch(&app, &mgr, &cmd, &args));
+        let r = dispatch_fut.await;
         if let Err(e) = &r {
           rt.log_op(format!("网页版命令 {cmd} 失败: {e}"));
         }
