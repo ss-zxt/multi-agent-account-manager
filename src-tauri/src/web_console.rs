@@ -75,7 +75,7 @@ impl WebConsoleRuntime {
       running: self.running.load(Ordering::SeqCst),
       port,
       token: cfg.token,
-      url: format!("http://127.0.0.1:{port}/#overview"),
+      url: format!("http://127.0.0.1:{port}/"),
       last_error: self.last_error.lock().ok().and_then(|g| g.clone()),
     }
   }
@@ -165,7 +165,7 @@ impl WebConsoleRuntime {
       *sg = Some(stop_tx);
     }
     self.running.store(true, Ordering::SeqCst);
-    self.log_op(format!("网页控制台已启动 http://{bind_addr}/#overview"));
+    self.log_op(format!("网页控制台已启动 http://{bind_addr}/（完整镜像）"));
     let rt = Arc::clone(self);
     let expected_token = next_cfg.token.clone();
     let handle = tauri::async_runtime::spawn(async move {
@@ -238,11 +238,11 @@ async fn write_json(stream: &mut TcpStream, status: &str, value: &Value) {
   .await;
 }
 
-/// 读请求头（控制台写操作无请求体需求，忽略 body）。
+/// 读请求头 + 请求体（/api/invoke 需要 JSON body，上限 8MB）。
 #[cfg(desktop)]
 async fn read_request_head(
   stream: &mut TcpStream,
-) -> Result<(String, HashMap<String, String>), String> {
+) -> Result<(String, HashMap<String, String>, Vec<u8>), String> {
   let mut buf = Vec::with_capacity(4096);
   let mut tmp = [0u8; 2048];
   let header_end = loop {
@@ -270,7 +270,26 @@ async fn read_request_head(
       headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
     }
   }
-  Ok((req_line, headers))
+  let content_length: usize = headers
+    .get("content-length")
+    .and_then(|v| v.trim().parse().ok())
+    .unwrap_or(0);
+  if content_length > 8 * 1024 * 1024 {
+    return Err("HTTP 请求体过大".to_string());
+  }
+  let mut body: Vec<u8> = buf[header_end + 4..].to_vec();
+  while body.len() < content_length {
+    let n = tokio::time::timeout(Duration::from_secs(15), stream.read(&mut tmp))
+      .await
+      .map_err(|_| "读取 HTTP 请求体超时".to_string())?
+      .map_err(|e| e.to_string())?;
+    if n == 0 {
+      break;
+    }
+    body.extend_from_slice(&tmp[..n]);
+  }
+  body.truncate(content_length);
+  Ok((req_line, headers, body))
 }
 
 #[cfg(desktop)]
@@ -337,6 +356,46 @@ fn token_ok(headers: &HashMap<String, String>, query: &str, expected: &str) -> b
   constant_time_eq(&presented, expected)
 }
 
+
+/// 完整镜像静态资源：复用 Tauri 打包时已嵌入的前端 dist 资产
+/// （asset_resolver），与桌面版同一份构建产物，零重复嵌入。
+/// SPA fallback：无扩展名的未知路径回 index.html。
+#[cfg(desktop)]
+async fn serve_frontend_asset(
+  stream: &mut TcpStream,
+  app: &tauri::AppHandle,
+  path: &str,
+) -> bool {
+  let decoded = percent_decode(path);
+  let rel = decoded.trim_start_matches('/');
+  let rel = if rel.is_empty() { "index.html" } else { rel };
+  if rel.contains("..") {
+    return false;
+  }
+  let resolver = app.asset_resolver();
+  let asset = resolver
+    .get(rel.to_string())
+    .or_else(|| {
+      if rel.contains('.') {
+        None
+      } else {
+        resolver.get("index.html".to_string())
+      }
+    });
+  match asset {
+    Some(asset) => {
+      let mime = if asset.mime_type.is_empty() {
+        "application/octet-stream".to_string()
+      } else {
+        asset.mime_type.clone()
+      };
+      let _ = write_response(stream, "200 OK", &mime, &asset.bytes).await;
+      true
+    }
+    None => false,
+  }
+}
+
 #[cfg(desktop)]
 async fn handle_http(
   mut stream: TcpStream,
@@ -345,7 +404,7 @@ async fn handle_http(
   rt: Arc<WebConsoleRuntime>,
   expected_token: &str,
 ) -> Result<(), String> {
-  let (req_line, headers) = read_request_head(&mut stream).await?;
+  let (req_line, headers, body) = read_request_head(&mut stream).await?;
   let mut parts = req_line.split_whitespace();
   let method = parts.next().unwrap_or("").to_string();
   let target = parts.next().unwrap_or("/").to_string();
@@ -367,8 +426,9 @@ async fn handle_http(
     }
   }
 
-  // 页面本身不含令牌，可直接打开；数据接口全部要令牌。
-  if method == "GET" && (path == "/" || path == "/index.html") {
+  // 状态面板保留在 /console；根路径给完整镜像（桌面版同一套前端资产）。
+  // 静态资产不含令牌，可直接打开；数据接口全部要令牌。
+  if method == "GET" && (path == "/console" || path == "/console/") {
     let _ = write_response(
       &mut stream,
       "200 OK",
@@ -376,6 +436,13 @@ async fn handle_http(
       CONSOLE_HTML.as_bytes(),
     )
     .await;
+    return Ok(());
+  }
+  if method == "GET" && !path.starts_with("/api/") {
+    if serve_frontend_asset(&mut stream, &app, &path).await {
+      return Ok(());
+    }
+    write_json(&mut stream, "404 Not Found", &json!({ "error": "not found" })).await;
     return Ok(());
   }
   if !path.starts_with("/api/") {
@@ -395,6 +462,25 @@ async fn handle_http(
   let seg: Vec<&str> = segments.iter().map(String::as_str).collect();
 
   let result: Result<Value, String> = match (method.as_str(), seg.as_slice()) {
+    ("POST", ["api", "invoke"]) => {
+      let payload: Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("invoke 请求体不是合法 JSON: {e}"))?;
+      let cmd = payload
+        .get("cmd")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      let args = payload.get("args").cloned().unwrap_or_else(|| json!({}));
+      if cmd.is_empty() {
+        Err("invoke 缺少 cmd".to_string())
+      } else {
+        let r = crate::web_invoke_dispatch(&app, &mgr, &cmd, &args).await;
+        if let Err(e) = &r {
+          rt.log_op(format!("网页版命令 {cmd} 失败: {e}"));
+        }
+        r
+      }
+    }
     ("GET", ["api", "overview"]) => {
       let mut overview = mgr.web_console_overview().await;
       if let Some(obj) = overview.as_object_mut() {

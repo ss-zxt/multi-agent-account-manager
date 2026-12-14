@@ -3134,6 +3134,1639 @@ fn try_forward_cue_callback_from_cli() -> bool {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+// ---- 网页版完整镜像：HTTP invoke 桥命令分发（白名单） ----
+// 由命令包装层生成后人工审定：数据类命令直达 SessionManager，
+// 窗口/WebView/文件对话框/凭据导出类命令不在白名单（默认拒绝）。
+#[cfg(desktop)]
+fn web_arg_str(args: &serde_json::Value, key: &str) -> Result<String, String> {
+  args
+    .get(key)
+    .and_then(|v| v.as_str())
+    .map(ToString::to_string)
+    .ok_or_else(|| format!("网页版命令缺少参数 {key}"))
+}
+#[cfg(desktop)]
+fn web_arg_opt_str(args: &serde_json::Value, key: &str) -> Option<String> {
+  args.get(key).and_then(|v| v.as_str()).map(ToString::to_string)
+}
+#[cfg(desktop)]
+fn web_arg_bool(args: &serde_json::Value, key: &str) -> Result<bool, String> {
+  args
+    .get(key)
+    .and_then(|v| v.as_bool())
+    .ok_or_else(|| format!("网页版命令缺少参数 {key}"))
+}
+#[cfg(desktop)]
+fn web_arg_opt_bool(args: &serde_json::Value, key: &str) -> Option<bool> {
+  args.get(key).and_then(|v| v.as_bool())
+}
+#[cfg(desktop)]
+fn web_arg_de<T: serde::de::DeserializeOwned>(
+  args: &serde_json::Value,
+  key: &str,
+) -> Result<T, String> {
+  let raw = args.get(key).cloned().unwrap_or(serde_json::Value::Null);
+  serde_json::from_value(raw).map_err(|e| format!("网页版命令参数 {key} 无效: {e}"))
+}
+#[cfg(desktop)]
+fn web_result_to_value<T: serde::Serialize>(
+  result: Result<T, String>,
+) -> Result<serde_json::Value, String> {
+  let value = result?;
+  serde_json::to_value(value).map_err(|e| e.to_string())
+}
+
+/// 网页版 invoke 分发：仅白名单命令可达，其余明确报错降级。
+#[cfg(desktop)]
+pub(crate) async fn web_invoke_dispatch(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  cmd: &str,
+  args: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+  let app = app.clone();
+  let mgr = mgr.clone();
+  match cmd {
+    "get_manager_state" => {
+
+      let __result = async {
+      Ok(mgr.get_snapshot().await)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "select_provider" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let __result = async {
+      mgr.select_provider(&app, &provider_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "add_account" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let alias = web_arg_str(args, "alias")?;
+      let proxy_url = web_arg_opt_str(args, "proxyUrl");
+      let timezone = web_arg_opt_str(args, "timezone");
+      let raw_cookies = web_arg_opt_str(args, "rawCookies");
+      let proxy_pool_id = web_arg_opt_str(args, "proxyPoolId");
+      let proxy_pool_node_id = web_arg_opt_str(args, "proxyPoolNodeId");
+      let proxy_via_relay = web_arg_opt_bool(args, "proxyViaRelay");
+      let __result = async {
+      mgr
+          .add_account(
+            &app,
+            &provider_id,
+            &alias,
+            proxy_url.as_deref(),
+            timezone.as_deref(),
+            raw_cookies.as_deref(),
+            proxy_pool_id.as_deref(),
+            proxy_pool_node_id.as_deref(),
+            proxy_via_relay,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "rename_account" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let alias = web_arg_str(args, "alias")?;
+      let proxy_url = web_arg_opt_str(args, "proxyUrl");
+      let timezone = web_arg_opt_str(args, "timezone");
+      let proxy_pool_id = web_arg_opt_str(args, "proxyPoolId");
+      let proxy_pool_node_id = web_arg_opt_str(args, "proxyPoolNodeId");
+      let proxy_via_relay = web_arg_opt_bool(args, "proxyViaRelay");
+      let __result = async {
+      mgr
+          .update_account_settings(
+            &app,
+            &provider_id,
+            &uuid,
+            &alias,
+            proxy_url.as_deref(),
+            timezone.as_deref(),
+            proxy_pool_id.as_deref(),
+            proxy_pool_node_id.as_deref(),
+            proxy_via_relay,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "import_account_cookies" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let raw_cookies = web_arg_str(args, "rawCookies")?;
+      let __result = async {
+      mgr
+          .import_account_cookies(&app, &provider_id, &uuid, &raw_cookies)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "start_cue_browser_login" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.start_cue_browser_login(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "import_cue_token_or_cookies" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let raw_input = web_arg_str(args, "rawInput")?;
+      let __result = async {
+      mgr.import_cue_token_or_cookies(&app, &uuid, &raw_input).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "refresh_cue_account_status" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.refresh_cue_account_status(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "sync_cue_agents" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.sync_cue_agents(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "select_cue_agent" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let agent_uid = web_arg_str(args, "agentUid")?;
+      let __result = async {
+      mgr.select_cue_agent(&app, &uuid, &agent_uid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "save_cue_custom_role" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let role_id = web_arg_opt_str(args, "roleId");
+      let name = web_arg_str(args, "name")?;
+      let session_uid = web_arg_opt_str(args, "sessionUid");
+      let role_prompt = web_arg_opt_str(args, "rolePrompt");
+      let __result = async {
+      mgr
+          .save_cue_custom_role(
+            &app,
+            &uuid,
+            role_id.as_deref(),
+            &name,
+            session_uid.as_deref(),
+            role_prompt.as_deref(),
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "delete_cue_custom_role" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let role_id = web_arg_str(args, "roleId")?;
+      let __result = async {
+      mgr.delete_cue_custom_role(&app, &uuid, &role_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "logout_cue_account" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.logout_cue_account(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "start_xiaodou_qr_login" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.start_xiaodou_qr_login(&uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "poll_xiaodou_qr_login" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let token = web_arg_str(args, "token")?;
+      let __result = async {
+      mgr.poll_xiaodou_qr_login(&app, &uuid, &token).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "logout_xiaodou_account" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.logout_xiaodou_account(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "start_dot_browser_login" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.start_dot_browser_login(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "cancel_dot_browser_login" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.cancel_dot_browser_login(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "complete_dot_oauth_callback" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let input = web_arg_str(args, "input")?;
+      let __result = async {
+      mgr.complete_dot_oauth_callback(&app, &uuid, &input).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "logout_dot_account" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.logout_dot_account(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "send_xiaodou_sms_code" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let mobile = web_arg_str(args, "mobile")?;
+      let __result = async {
+      mgr.send_xiaodou_sms_code(&uuid, &mobile).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "login_xiaodou_sms_code" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let mobile = web_arg_str(args, "mobile")?;
+      let code = web_arg_str(args, "code")?;
+      let __result = async {
+      mgr.login_xiaodou_sms_code(&app, &uuid, &mobile, &code).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "open_xiaodou_sso_login" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.open_xiaodou_sso_login(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "check_xiaodou_login_status" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.check_xiaodou_login_status(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "cancel_cue_browser_waiting" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.cancel_cue_browser_waiting(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "reopen_hark_browser_login" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.reopen_hark_browser_login(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "cancel_hark_browser_waiting" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.cancel_hark_browser_waiting(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "send_cue_direct_message" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let content = web_arg_str(args, "content")?;
+      let __result = async {
+      mgr.send_cue_direct_message(&app, &uuid, &content).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "clear_cue_direct_chat" => {
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.clear_cue_direct_chat(&app, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "set_account_lightweight_chat" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let enabled = web_arg_bool(args, "enabled")?;
+      let __result = async {
+      mgr
+          .set_account_lightweight_chat(&app, &provider_id, &uuid, enabled)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "batch_set_lightweight_chat" => {
+      let enabled = web_arg_bool(args, "enabled")?;
+      let __result = async {
+      mgr.batch_set_lightweight_chat(&app, enabled).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_status" => {
+
+      let __result = async {
+      Ok(mgr.aliasmode_status().await)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_ensure_running" => {
+
+      let __result = async {
+      Ok(mgr.aliasmode_ensure_running().await)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_download_install" => {
+
+      let __result = async {
+      mgr.aliasmode_download_install().await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_list_profiles" => {
+
+      let __result = async {
+      mgr.aliasmode_list_profiles().await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_set_account_binding" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let enabled = web_arg_bool(args, "enabled")?;
+      let profile_id = web_arg_opt_str(args, "profileId");
+      let profile_name = web_arg_opt_str(args, "profileName");
+      let __result = async {
+      mgr
+          .aliasmode_set_account_binding(&app, &provider_id, &uuid, enabled, profile_id, profile_name)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_open_account" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.aliasmode_open_account(&app, &provider_id, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_close_account" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.aliasmode_close_account(&app, &provider_id, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_update_settings" => {
+      let enabled = web_arg_bool(args, "enabled")?;
+      let api_base = web_arg_str(args, "apiBase")?;
+      let close_on_switch = web_arg_bool(args, "closeOnSwitch")?;
+      let embed_window = web_arg_bool(args, "embedWindow")?;
+      let __result = async {
+      mgr
+          .aliasmode_update_settings(&app, enabled, &api_base, close_on_switch, embed_window)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_embed_state" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.aliasmode_embed_state(&provider_id, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_popout_account" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.aliasmode_popout_account(&provider_id, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "send_direct_message" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let content = web_arg_str(args, "content")?;
+      let attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>> = web_arg_de(args, "attachments")?;
+      let __result = async {
+      mgr
+          .send_direct_message(&app, &provider_id, &uuid, &content, attachments)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "resolve_direct_approval" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let msg_id = web_arg_str(args, "msgId")?;
+      let decision = web_arg_str(args, "decision")?;
+      let __result = async {
+      mgr
+          .resolve_direct_approval(&app, &provider_id, &uuid, &msg_id, &decision)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "clear_direct_chat" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.clear_direct_chat(&app, &provider_id, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "cancel_direct_message" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let msg_id = web_arg_str(args, "msgId")?;
+      let __result = async {
+      mgr
+          .cancel_direct_message(&app, &provider_id, &uuid, &msg_id)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "retry_direct_message" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let msg_id = web_arg_str(args, "msgId")?;
+      let __result = async {
+      mgr
+          .retry_direct_message(&app, &provider_id, &uuid, &msg_id)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "export_chat_markdown" => {
+      let filename = web_arg_str(args, "filename")?;
+      let content = web_arg_str(args, "content")?;
+      let __result = async {
+      mgr.export_chat_markdown(&app, &filename, &content).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "set_protocol_capture_enabled" => {
+      let enabled = web_arg_bool(args, "enabled")?;
+      let __result = async {
+      mgr.set_protocol_capture_enabled(&app, enabled).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "remove_account" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.remove_account(&app, &provider_id, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "reorder_accounts" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let ordered_uuids: Vec<String> = web_arg_de(args, "orderedUuids")?;
+      let __result = async {
+      mgr.reorder_accounts(&provider_id, ordered_uuids).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "reorder_providers" => {
+      let ordered_provider_ids: Vec<String> = web_arg_de(args, "orderedProviderIds")?;
+      let __result = async {
+      mgr.reorder_providers(ordered_provider_ids).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "reorder_group_chats" => {
+      let ordered_group_ids: Vec<String> = web_arg_de(args, "orderedGroupIds")?;
+      let __result = async {
+      mgr.reorder_group_chats(ordered_group_ids).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "switch_account" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.switch_account(&app, &provider_id, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "set_modal_active" => Ok(serde_json::to_value(mgr.get_snapshot().await).map_err(|e| e.to_string())?),
+    "set_ui_zoom" => Ok(serde_json::to_value(mgr.get_snapshot().await).map_err(|e| e.to_string())?),
+    "set_desktop_drawer_open" => Ok(serde_json::to_value(mgr.get_snapshot().await).map_err(|e| e.to_string())?),
+    "set_desktop_left_pane_width" => Ok(serde_json::to_value(mgr.get_snapshot().await).map_err(|e| e.to_string())?),
+    "set_app_theme" => Ok(serde_json::Value::Null),
+    "set_app_language" => {
+      let language = web_arg_str(args, "language")?;
+      let __result = async {
+      let english = match language.as_str() { "en" => true, "zh-CN" => false, _ => return Err("Unsupported app language".to_string()) };
+            mgr.set_ui_language(english);
+            Ok(())
+      }.await;
+      web_result_to_value(__result)
+    }
+    "open_official_site" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let __result = async {
+      mgr.open_official_site(&app, &provider_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "resolve_uuid_conflict" => {
+      let keep_provider_id = web_arg_str(args, "keepProviderId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.resolve_uuid_conflict(&keep_provider_id, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "dismiss_notice" => {
+
+      let __result = async {
+      Ok(mgr.dismiss_notice().await)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "trigger_quota_sync" => {
+
+      let __result = async {
+      mgr.trigger_silent_sync(&app, true).await;
+        Ok(mgr.get_snapshot().await)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "test_account_proxy" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let proxy_url = web_arg_str(args, "proxyUrl")?;
+      let account_uuid = web_arg_opt_str(args, "accountUuid");
+      let proxy_pool_id = web_arg_opt_str(args, "proxyPoolId");
+      let proxy_pool_node_id = web_arg_opt_str(args, "proxyPoolNodeId");
+      let proxy_via_relay = web_arg_opt_bool(args, "proxyViaRelay");
+      let __result = async {
+      mgr
+          .test_account_proxy(
+            &app,
+            &provider_id,
+            &proxy_url,
+            account_uuid.as_deref(),
+            proxy_pool_id.as_deref(),
+            proxy_pool_node_id.as_deref(),
+            proxy_via_relay,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "proxy_ip_quality" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let proxy_url = web_arg_str(args, "proxyUrl")?;
+      let account_uuid = web_arg_opt_str(args, "accountUuid");
+      let proxy_pool_id = web_arg_opt_str(args, "proxyPoolId");
+      let proxy_pool_node_id = web_arg_opt_str(args, "proxyPoolNodeId");
+      let proxy_via_relay = web_arg_opt_bool(args, "proxyViaRelay");
+      let timezone = web_arg_opt_str(args, "timezone");
+      let __result = async {
+      mgr
+          .proxy_ip_quality(
+            &app,
+            &provider_id,
+            &proxy_url,
+            account_uuid.as_deref(),
+            proxy_pool_id.as_deref(),
+            proxy_pool_node_id.as_deref(),
+            proxy_via_relay,
+            timezone.as_deref(),
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_relay_proxy_settings" => {
+      let enabled = web_arg_bool(args, "enabled")?;
+      let pool_id = web_arg_opt_str(args, "poolId");
+      let node_id = web_arg_opt_str(args, "nodeId");
+      let manual_url = web_arg_opt_str(args, "manualUrl");
+      let bypass_tun = web_arg_opt_bool(args, "bypassTun");
+      let enable_ipv6 = web_arg_opt_bool(args, "enableIpv6");
+      let __result = async {
+      mgr
+          .update_relay_proxy_settings(
+            &app,
+            enabled,
+            pool_id.as_deref(),
+            node_id.as_deref(),
+            manual_url.as_deref(),
+            bypass_tun,
+            enable_ipv6,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "fetch_subscription_nodes" => {
+      let source = web_arg_str(args, "source")?;
+      let __result = async {
+      mgr.fetch_subscription_nodes(&source).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "save_proxy_pool" => {
+      let id = web_arg_opt_str(args, "id");
+      let name = web_arg_str(args, "name")?;
+      let raw_proxies: Vec<String> = web_arg_de(args, "rawProxies")?;
+      let timezone = web_arg_opt_str(args, "timezone");
+      let account_keys: Vec<AccountKey> = web_arg_de(args, "accountKeys")?;
+      let subscription_url = web_arg_opt_str(args, "subscriptionUrl");
+      let node_filter = web_arg_opt_str(args, "nodeFilter");
+      let subscription_nodes: Option<Vec<SubscriptionNode>> = web_arg_de(args, "subscriptionNodes")?;
+      let bypass_tun = web_arg_opt_bool(args, "bypassTun");
+      let dynamic_rotating = web_arg_opt_bool(args, "dynamicRotating");
+      let enable_ipv6 = web_arg_opt_bool(args, "enableIpv6");
+      let __result = async {
+      mgr
+          .save_proxy_pool(
+            &app,
+            id.as_deref(),
+            &name,
+            &raw_proxies,
+            timezone.as_deref(),
+            &account_keys,
+            subscription_url.as_deref(),
+            node_filter.as_deref(),
+            subscription_nodes,
+            bypass_tun.unwrap_or(true),
+            dynamic_rotating.unwrap_or(false),
+            enable_ipv6,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "rotate_account_proxy_session" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr
+          .rotate_account_proxy_session(&app, &provider_id, &uuid)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "delete_proxy_pool" => {
+      let pool_id = web_arg_str(args, "poolId")?;
+      let __result = async {
+      mgr.delete_proxy_pool(&app, &pool_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "test_proxy_pool" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let raw_proxies: Vec<String> = web_arg_de(args, "rawProxies")?;
+      let subscription_nodes: Option<Vec<SubscriptionNode>> = web_arg_de(args, "subscriptionNodes")?;
+      let bypass_tun = web_arg_opt_bool(args, "bypassTun");
+      let enable_ipv6 = web_arg_opt_bool(args, "enableIpv6");
+      let __result = async {
+      mgr
+          .test_proxy_pool(
+            &app,
+            &provider_id,
+            &raw_proxies,
+            subscription_nodes,
+            bypass_tun.unwrap_or(true),
+            enable_ipv6,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "check_accounts_proxy_health" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let __result = async {
+      mgr.check_accounts_proxy_health(&provider_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "clear_account_data" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let __result = async {
+      mgr.clear_account_data(&app, &provider_id, &uuid).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_app_settings" => {
+      let minimize_to_tray = web_arg_bool(args, "minimizeToTray")?;
+      let global_shortcut = web_arg_str(args, "globalShortcut")?;
+      let auto_approve = web_arg_opt_bool(args, "autoApprove");
+      let isolate_same_proxy_keep_alive = web_arg_opt_bool(args, "isolateSameProxyKeepAlive");
+      let max_warm_desktop_views: Option<u8> = web_arg_de(args, "maxWarmDesktopViews")?;
+      let idle_reclaim_mins: Option<u16> = web_arg_de(args, "idleReclaimMins")?;
+      let silent_sync_interval_mins: Option<u16> = web_arg_de(args, "silentSyncIntervalMins")?;
+      let enable_protocol_transport = web_arg_opt_bool(args, "enableProtocolTransport");
+      let ui_zoom_percent: Option<u16> = web_arg_de(args, "uiZoomPercent")?;
+      let reply_notification_enabled = web_arg_opt_bool(args, "replyNotificationEnabled");
+      let reply_sound_enabled = web_arg_opt_bool(args, "replySoundEnabled");
+      let reply_sound_preset = web_arg_opt_str(args, "replySoundPreset");
+      let reply_sound_volume: Option<u8> = web_arg_de(args, "replySoundVolume")?;
+      let reply_sound_custom_name = web_arg_opt_str(args, "replySoundCustomName");
+      let reply_sound_custom_data_url = web_arg_opt_str(args, "replySoundCustomDataUrl");
+      let clear_reply_sound_custom = web_arg_opt_bool(args, "clearReplySoundCustom");
+      let notify_only_when_background = web_arg_opt_bool(args, "notifyOnlyWhenBackground");
+      let download_directory = web_arg_opt_str(args, "downloadDirectory");
+      let __result = async {
+      mgr
+          .update_app_settings(
+            &app,
+            minimize_to_tray,
+            &global_shortcut,
+            auto_approve,
+            isolate_same_proxy_keep_alive,
+            max_warm_desktop_views,
+            idle_reclaim_mins,
+            silent_sync_interval_mins,
+            enable_protocol_transport,
+            ui_zoom_percent,
+            reply_notification_enabled,
+            reply_sound_enabled,
+            reply_sound_preset,
+            reply_sound_volume,
+            reply_sound_custom_name,
+            reply_sound_custom_data_url,
+            clear_reply_sound_custom,
+            notify_only_when_background,
+            download_directory,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "test_reply_notification" => Ok(serde_json::Value::Null),
+    "switch_direct_chat_topic" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let topic_id = web_arg_str(args, "topicId")?;
+      let __result = async {
+      mgr
+          .switch_direct_chat_topic(&app, &provider_id, &uuid, &topic_id)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "delete_direct_chat_topic" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let uuid = web_arg_str(args, "uuid")?;
+      let topic_id = web_arg_str(args, "topicId")?;
+      let __result = async {
+      mgr
+          .delete_direct_chat_topic(&app, &provider_id, &uuid, &topic_id)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "save_prompt_template" => {
+      let id = web_arg_opt_str(args, "id");
+      let shortcut = web_arg_str(args, "shortcut")?;
+      let title = web_arg_str(args, "title")?;
+      let content = web_arg_str(args, "content")?;
+      let __result = async {
+      mgr
+          .save_prompt_template(&app, id.as_deref(), &shortcut, &title, &content)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "delete_prompt_template" => {
+      let id = web_arg_str(args, "id")?;
+      let __result = async {
+      mgr.delete_prompt_template(&app, &id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "upsert_note" => {
+      let id = web_arg_opt_str(args, "id");
+      let title = web_arg_str(args, "title")?;
+      let content = web_arg_str(args, "content")?;
+      let tags: Vec<String> = web_arg_de(args, "tags")?;
+      let pinned = web_arg_bool(args, "pinned")?;
+      let source_label = web_arg_opt_str(args, "sourceLabel");
+      let __result = async {
+      mgr
+          .upsert_note(
+            &app,
+            id.as_deref(),
+            &title,
+            &content,
+            tags,
+            pinned,
+            source_label.as_deref(),
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "delete_note" => {
+      let note_id = web_arg_str(args, "noteId")?;
+      let __result = async {
+      mgr.delete_note(&app, &note_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "set_ai_note_access" => {
+      let enabled = web_arg_bool(args, "enabled")?;
+      let __result = async {
+      mgr.set_ai_note_access(&app, enabled).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "resolve_ai_note_action" => {
+      let scope = web_arg_str(args, "scope")?;
+      let target_id = web_arg_str(args, "targetId")?;
+      let msg_id = web_arg_str(args, "msgId")?;
+      let action_id = web_arg_str(args, "actionId")?;
+      let approve = web_arg_bool(args, "approve")?;
+      let __result = async {
+      mgr
+          .resolve_ai_note_action(&app, &scope, &target_id, &msg_id, &action_id, approve)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "undo_ai_note_action" => {
+      let scope = web_arg_str(args, "scope")?;
+      let target_id = web_arg_str(args, "targetId")?;
+      let msg_id = web_arg_str(args, "msgId")?;
+      let action_id = web_arg_str(args, "actionId")?;
+      let __result = async {
+      mgr
+          .undo_ai_note_action(&app, &scope, &target_id, &msg_id, &action_id)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "export_note_markdown" => {
+      let note_id = web_arg_str(args, "noteId")?;
+      let __result = async {
+      mgr.export_note_markdown(&app, &note_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "add_custom_provider" => {
+      let name = web_arg_str(args, "name")?;
+      let short_name = web_arg_opt_str(args, "shortName");
+      let entry_url = web_arg_str(args, "entryUrl")?;
+      let allowed_hosts: Option<Vec<String>> = web_arg_de(args, "allowedHosts")?;
+      let __result = async {
+      mgr
+          .add_custom_provider(
+            &app,
+            &name,
+            short_name.as_deref(),
+            &entry_url,
+            allowed_hosts.unwrap_or_default(),
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "delete_custom_provider" => {
+      let provider_id = web_arg_str(args, "providerId")?;
+      let __result = async {
+      mgr.delete_custom_provider(&app, &provider_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "get_browser_bridge_status" => {
+
+      let __result = async {
+      Ok(mgr.get_browser_bridge_status().await)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "get_local_mcp_status" => {
+
+      let __result = async {
+      Ok(mgr.get_local_mcp_status())
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_local_mcp_server" => {
+      let enabled = web_arg_bool(args, "enabled")?;
+      let port: u16 = web_arg_de(args, "port")?;
+      let regenerate_token = web_arg_opt_bool(args, "regenerateToken");
+      let __result = async {
+      let (_snap, status) = mgr
+            .update_local_mcp_server(&app, enabled, port, regenerate_token.unwrap_or(false))
+            .await?;
+          Ok(status)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "get_web_console_status" => {
+
+      let __result = async {
+      Ok(mgr.get_web_console_status())
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_web_console" => {
+      let enabled = web_arg_bool(args, "enabled")?;
+      let port: u16 = web_arg_de(args, "port")?;
+      let regenerate_token = web_arg_opt_bool(args, "regenerateToken");
+      let __result = async {
+      let (_snap, status) = mgr
+            .update_web_console(&app, enabled, port, regenerate_token.unwrap_or(false))
+            .await?;
+          Ok(status)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "upsert_mcp_server" => {
+      let config: McpServerConfig = web_arg_de(args, "config")?;
+      let __result = async {
+      mgr.upsert_mcp_server(&app, config).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "delete_mcp_server" => {
+      let id = web_arg_str(args, "id")?;
+      let __result = async {
+      mgr.delete_mcp_server(&app, &id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "test_mcp_server" => {
+      let config: McpServerConfig = web_arg_de(args, "config")?;
+      let __result = async {
+      match mcp_bridge::list_server_tools(&config).await {
+            Ok(tools) => Ok(McpToolTestResult {
+              ok: true,
+              tools,
+              error: None,
+            }),
+            Err(err) => Ok(McpToolTestResult {
+              ok: false,
+              tools: Vec::new(),
+              error: Some(err),
+            }),
+          }
+      }.await;
+      web_result_to_value(__result)
+    }
+    "concat_status" => {
+
+      let __result = async {
+      Ok(concat::status())
+      }.await;
+      web_result_to_value(__result)
+    }
+    "concat_open" => {
+
+      let __result = async {
+      concat::open_gui()
+      }.await;
+      web_result_to_value(__result)
+    }
+    "concat_connect" => {
+
+      let __result = async {
+      mgr.concat_connect(&app).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_browser_bridge_config" => {
+      let enabled = web_arg_bool(args, "enabled")?;
+      let port: u16 = web_arg_de(args, "port")?;
+      let max_agent_steps: u8 = web_arg_de(args, "maxAgentSteps")?;
+      let require_approval_for_sensitive = web_arg_bool(args, "requireApprovalForSensitive")?;
+      let regenerate_token = web_arg_opt_bool(args, "regenerateToken");
+      let __result = async {
+      let (snapshot, status) = mgr
+            .update_browser_bridge_config(
+              &app,
+              enabled,
+              port,
+              max_agent_steps,
+              require_approval_for_sensitive,
+              regenerate_token.unwrap_or(false),
+            )
+            .await?;
+          Ok(BrowserBridgeUpdateResponse { snapshot, status })
+      }.await;
+      web_result_to_value(__result)
+    }
+    "get_im_channel_statuses" => {
+
+      let __result = async {
+      Ok(mgr.get_im_channel_statuses().await)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "save_im_channel" => {
+      let channel: ImChannelConfig = web_arg_de(args, "channel")?;
+      let __result = async {
+      let (snapshot, statuses) = mgr.save_im_channel(&app, channel).await?;
+          Ok(ImChannelSaveResponse { snapshot, statuses })
+      }.await;
+      web_result_to_value(__result)
+    }
+    "delete_im_channel" => {
+      let channel_id = web_arg_str(args, "channelId")?;
+      let __result = async {
+      let (snapshot, statuses) = mgr.delete_im_channel(&app, channel_id).await?;
+          Ok(ImChannelSaveResponse { snapshot, statuses })
+      }.await;
+      web_result_to_value(__result)
+    }
+    "start_wechat_ilink_qr_login" => {
+      let base_url = web_arg_opt_str(args, "baseUrl");
+      let __result = async {
+      crate::im_channel::start_wechat_qr_login(
+            base_url
+              .as_deref()
+              .unwrap_or(storage::DEFAULT_WECHAT_ILINK_BASE_URL),
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "poll_wechat_ilink_qr_login" => {
+      let base_url = web_arg_opt_str(args, "baseUrl");
+      let qrcode = web_arg_str(args, "qrcode")?;
+      let __result = async {
+      crate::im_channel::poll_wechat_qr_login(
+            base_url
+              .as_deref()
+              .unwrap_or(storage::DEFAULT_WECHAT_ILINK_BASE_URL),
+            &qrcode,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_cloud_sync_config" => {
+      let config: CloudSyncRequestConfig = web_arg_de(args, "config")?;
+      let sync_passphrase = web_arg_str(args, "syncPassphrase")?;
+      let auto_sync_enabled = web_arg_bool(args, "autoSyncEnabled")?;
+      let auto_pull_on_startup = web_arg_bool(args, "autoPullOnStartup")?;
+      let auto_push_on_auth = web_arg_bool(args, "autoPushOnAuth")?;
+      let auto_pull_on_resume = web_arg_bool(args, "autoPullOnResume")?;
+      let auto_push_interval_mins: u16 = web_arg_de(args, "autoPushIntervalMins")?;
+      let auto_include_proxy = web_arg_bool(args, "autoIncludeProxy")?;
+      let __result = async {
+      mgr
+          .update_cloud_sync_config(
+            &app,
+            config,
+            &sync_passphrase,
+            auto_sync_enabled,
+            auto_pull_on_startup,
+            auto_push_on_auth,
+            auto_pull_on_resume,
+            auto_push_interval_mins,
+            auto_include_proxy,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "import_cloud_sync_config_uri" => {
+      let config_uri = web_arg_str(args, "configUri")?;
+      let pull_now = web_arg_opt_bool(args, "pullNow");
+      let __result = async {
+      mgr
+          .import_cloud_sync_config_uri(&app, config_uri, pull_now.unwrap_or(true))
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_webdav_auto_sync" => {
+      let url = web_arg_str(args, "url")?;
+      let username = web_arg_str(args, "username")?;
+      let password = web_arg_str(args, "password")?;
+      let filename = web_arg_opt_str(args, "filename");
+      let sync_passphrase = web_arg_str(args, "syncPassphrase")?;
+      let auto_sync_enabled = web_arg_bool(args, "autoSyncEnabled")?;
+      let auto_pull_on_startup = web_arg_bool(args, "autoPullOnStartup")?;
+      let auto_push_interval_mins: u16 = web_arg_de(args, "autoPushIntervalMins")?;
+      let auto_include_proxy = web_arg_bool(args, "autoIncludeProxy")?;
+      let __result = async {
+      mgr
+          .update_webdav_auto_sync(
+            &app,
+            &url,
+            &username,
+            &password,
+            filename.as_deref(),
+            &sync_passphrase,
+            auto_sync_enabled,
+            auto_pull_on_startup,
+            auto_push_interval_mins,
+            auto_include_proxy,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "import_sync_bundle" => {
+      let bundle_json = web_arg_str(args, "bundleJson")?;
+      let passphrase = web_arg_str(args, "passphrase")?;
+      let include_proxy = web_arg_opt_bool(args, "includeProxy");
+      let __result = async {
+      mgr
+          .import_sync_bundle(&app, bundle_json, passphrase, include_proxy.unwrap_or(false))
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "start_lan_sync_share" => {
+      let passphrase = web_arg_opt_str(args, "passphrase");
+      let include_proxy = web_arg_opt_bool(args, "includeProxy");
+      let account_keys: Option<Vec<String>> = web_arg_de(args, "accountKeys")?;
+      let __result = async {
+      mgr
+          .start_lan_sync_share(
+            &app,
+            passphrase,
+            include_proxy.unwrap_or(false),
+            account_keys,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "start_relay_sync_share" => {
+      let relay_url = web_arg_opt_str(args, "relayUrl");
+      let include_proxy = web_arg_opt_bool(args, "includeProxy");
+      let account_keys: Option<Vec<String>> = web_arg_de(args, "accountKeys")?;
+      let __result = async {
+      mgr
+          .start_relay_sync_share(
+            &app,
+            relay_url,
+            include_proxy.unwrap_or(false),
+            account_keys,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "stop_lan_sync_share" => {
+
+      let __result = async {
+      mgr.stop_lan_sync_share(&app).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "pull_lan_sync_share" => {
+      let address = web_arg_str(args, "address")?;
+      let passphrase = web_arg_str(args, "passphrase")?;
+      let include_proxy = web_arg_opt_bool(args, "includeProxy");
+      let __result = async {
+      mgr
+          .pull_lan_sync_share(&app, address, passphrase, include_proxy.unwrap_or(false))
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "test_cloud_sync" => {
+      let config: CloudSyncRequestConfig = web_arg_de(args, "config")?;
+      let __result = async {
+      mgr.test_cloud_sync(&app, config).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "push_cloud_sync" => {
+      let config: CloudSyncRequestConfig = web_arg_de(args, "config")?;
+      let passphrase = web_arg_str(args, "passphrase")?;
+      let include_proxy = web_arg_opt_bool(args, "includeProxy");
+      let account_keys: Option<Vec<String>> = web_arg_de(args, "accountKeys")?;
+      let __result = async {
+      mgr
+          .push_cloud_sync(
+            &app,
+            config,
+            passphrase,
+            include_proxy.unwrap_or(false),
+            account_keys,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "pull_cloud_sync" => {
+      let config: CloudSyncRequestConfig = web_arg_de(args, "config")?;
+      let passphrase = web_arg_str(args, "passphrase")?;
+      let include_proxy = web_arg_opt_bool(args, "includeProxy");
+      let __result = async {
+      mgr
+          .pull_cloud_sync(&app, config, passphrase, include_proxy.unwrap_or(false))
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "self_hosted_sync_auth" => {
+      let url = web_arg_str(args, "url")?;
+      let username = web_arg_str(args, "username")?;
+      let password = web_arg_str(args, "password")?;
+      let invite_code = web_arg_opt_str(args, "inviteCode");
+      let sync_passphrase = web_arg_str(args, "syncPassphrase")?;
+      let is_register = web_arg_bool(args, "isRegister")?;
+      let sync_realtime_enabled = web_arg_opt_bool(args, "syncRealtimeEnabled");
+      let __result = async {
+      mgr
+          .self_hosted_sync_auth(
+            &app,
+            url,
+            username,
+            password,
+            invite_code,
+            sync_passphrase,
+            is_register,
+            sync_realtime_enabled.unwrap_or(true),
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "self_hosted_sync_list_devices" => {
+
+      let __result = async {
+      mgr.self_hosted_sync_list_devices(&app).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "self_hosted_sync_revoke_device" => {
+      let device_id = web_arg_str(args, "deviceId")?;
+      let __result = async {
+      mgr.self_hosted_sync_revoke_device(&app, &device_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "self_hosted_sync_logout" => {
+
+      let __result = async {
+      mgr.self_hosted_sync_logout(&app).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "self_hosted_sync_pull_events_now" => {
+
+      let __result = async {
+      mgr.self_hosted_sync_pull_events_now(&app).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "test_webdav_sync" => {
+      let url = web_arg_str(args, "url")?;
+      let username = web_arg_str(args, "username")?;
+      let password = web_arg_str(args, "password")?;
+      let filename = web_arg_opt_str(args, "filename");
+      let __result = async {
+      mgr
+          .test_webdav_sync(&app, url, username, password, filename)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "push_webdav_sync" => {
+      let url = web_arg_str(args, "url")?;
+      let username = web_arg_str(args, "username")?;
+      let password = web_arg_str(args, "password")?;
+      let filename = web_arg_opt_str(args, "filename");
+      let passphrase = web_arg_str(args, "passphrase")?;
+      let include_proxy = web_arg_opt_bool(args, "includeProxy");
+      let account_keys: Option<Vec<String>> = web_arg_de(args, "accountKeys")?;
+      let __result = async {
+      mgr
+          .push_webdav_sync(
+            &app,
+            url,
+            username,
+            password,
+            filename,
+            passphrase,
+            include_proxy.unwrap_or(false),
+            account_keys,
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "pull_webdav_sync" => {
+      let url = web_arg_str(args, "url")?;
+      let username = web_arg_str(args, "username")?;
+      let password = web_arg_str(args, "password")?;
+      let filename = web_arg_opt_str(args, "filename");
+      let passphrase = web_arg_str(args, "passphrase")?;
+      let include_proxy = web_arg_opt_bool(args, "includeProxy");
+      let __result = async {
+      mgr
+          .pull_webdav_sync(
+            &app,
+            url,
+            username,
+            password,
+            filename,
+            passphrase,
+            include_proxy.unwrap_or(false),
+          )
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "select_group_chat" => {
+      let group_id = web_arg_opt_str(args, "groupId");
+      let __result = async {
+      mgr.select_group_chat(&app, group_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "create_group_chat" => {
+      let name = web_arg_str(args, "name")?;
+      let members: Vec<AccountKey> = web_arg_de(args, "members")?;
+      let __result = async {
+      mgr.create_group_chat(&app, name, members).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_group_chat" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let name = web_arg_str(args, "name")?;
+      let members: Vec<AccountKey> = web_arg_de(args, "members")?;
+      let __result = async {
+      mgr.update_group_chat(&app, group_id, name, members).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "delete_group_chat" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let __result = async {
+      mgr.delete_group_chat(&app, group_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "send_group_message" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let content = web_arg_str(args, "content")?;
+      let target_members: Option<Vec<AccountKey>> = web_arg_de(args, "targetMembers")?;
+      let auto_channels: Option<Vec<String>> = web_arg_de(args, "autoChannels")?;
+      let attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>> = web_arg_de(args, "attachments")?;
+      let reply_to_id = web_arg_opt_str(args, "replyToId");
+      let __result = async {
+      mgr
+          .send_group_message(&app, group_id, content, target_members, auto_channels, attachments, reply_to_id)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "retry_group_message" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let msg_id = web_arg_str(args, "msgId")?;
+      let __result = async {
+      mgr.retry_group_message(&app, group_id, msg_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "resolve_group_approval" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let msg_id = web_arg_str(args, "msgId")?;
+      let decision = web_arg_str(args, "decision")?;
+      let input_text = web_arg_opt_str(args, "inputText");
+      let __result = async {
+      mgr
+          .resolve_group_approval(&app, group_id, msg_id, decision, input_text)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "load_cached_media" => {
+      let cache_file = web_arg_str(args, "cacheFile")?;
+      let __result = async {
+      mgr.load_cached_media(&app, cache_file).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "sync_group_message_reply" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let msg_id = web_arg_str(args, "msgId")?;
+      let __result = async {
+      mgr.sync_group_message_reply(&app, group_id, msg_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "clear_group_messages" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let __result = async {
+      mgr.clear_group_messages(group_id).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "start_group_new_topic" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let keep_shared_context = web_arg_bool(args, "keepSharedContext")?;
+      let __result = async {
+      mgr.start_group_new_topic(group_id, keep_shared_context).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_group_knowledge" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let shared_context = web_arg_str(args, "sharedContext")?;
+      let shared_skills: Vec<GroupSharedSkill> = web_arg_de(args, "sharedSkills")?;
+      let member_roles: Vec<GroupMemberRole> = web_arg_de(args, "memberRoles")?;
+      let __result = async {
+      let snap = mgr
+          .update_group_knowledge(group_id.clone(), shared_context, shared_skills, member_roles)
+          .await?;
+        mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
+        Ok(snap)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "append_group_shared_context" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let snippet = web_arg_str(args, "snippet")?;
+      let __result = async {
+      let snap = mgr
+          .append_group_shared_context(group_id.clone(), snippet)
+          .await?;
+        mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
+        Ok(snap)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "upsert_external_agent" => {
+      let id = web_arg_opt_str(args, "id");
+      let kind: ExternalAgentKind = web_arg_de(args, "kind")?;
+      let name = web_arg_str(args, "name")?;
+      let base_url = web_arg_str(args, "baseUrl")?;
+      let api_key = web_arg_str(args, "apiKey")?;
+      let model = web_arg_str(args, "model")?;
+      let command = web_arg_str(args, "command")?;
+      let args: Vec<String> = web_arg_de(args, "args")?;
+      let workdir = web_arg_opt_str(args, "workdir");
+      let provider_preset = web_arg_opt_str(args, "providerPreset");
+      let supports_vision = web_arg_opt_bool(args, "supportsVision");
+      let enable_computer_use = web_arg_opt_bool(args, "enableComputerUse");
+      let __result = async {
+      let res = mgr
+          .upsert_external_agent(
+            id,
+            kind,
+            name,
+            base_url,
+            api_key,
+            model,
+            command,
+            args,
+            workdir,
+            provider_preset,
+            supports_vision,
+            enable_computer_use,
+          )
+          .await?;
+        mgr.push_local_host_presence(&app).await;
+        Ok(res)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "fetch_openai_models" => {
+      let base_url = web_arg_str(args, "baseUrl")?;
+      let api_key = web_arg_str(args, "apiKey")?;
+      let __result = async {
+      group_transport::fetch_openai_models(&base_url, &api_key).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "check_desktop_control_permissions" => {
+
+      let __result = async {
+      Ok(desktop_tools::check_permissions())
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_computer_use_settings" => {
+      let settings: ComputerUseSettings = web_arg_de(args, "settings")?;
+      let __result = async {
+      mgr.update_computer_use_settings(&app, settings).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "stop_desktop_control" => {
+
+      let __result = async {
+      use tauri::Emitter;
+
+
+        desktop_tools::trigger_emergency_stop();
+        let _ = app.emit(
+          "desktop-control-progress",
+          desktop_tools::DesktopControlProgress {
+            active: false,
+            step: 0,
+            max_steps: 0,
+            action: "已手动停止".to_string(),
+            target_name: String::new(),
+          },
+        );
+        Ok(())
+      }.await;
+      web_result_to_value(__result)
+    }
+    "resolve_desktop_approval" => {
+      let approval_id = web_arg_str(args, "approvalId")?;
+      let decision = web_arg_str(args, "decision")?;
+      let __result = async {
+      mgr
+          .resolve_desktop_approval_by_id(&app, &approval_id, &decision)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "delete_external_agent" => {
+      let id = web_arg_str(args, "id")?;
+      let __result = async {
+      let res = mgr.delete_external_agent(id).await?;
+        mgr.push_local_host_presence(&app).await;
+        Ok(res)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "update_group_workflow" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let workflow_mode: GroupWorkflowMode = web_arg_de(args, "workflowMode")?;
+      let max_relay_hops: u8 = web_arg_de(args, "maxRelayHops")?;
+      let commander: Option<AccountKey> = web_arg_de(args, "commander")?;
+      let cross_member_context = web_arg_opt_bool(args, "crossMemberContext");
+      let __result = async {
+      mgr
+          .update_group_workflow(group_id, workflow_mode, max_relay_hops, commander, cross_member_context)
+          .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "reset_group_thread_binding" => {
+      let group_id = web_arg_str(args, "groupId")?;
+      let member: AccountKey = web_arg_de(args, "member")?;
+      let __result = async {
+      mgr.reset_group_thread_binding(group_id, member).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "get_site_adapters" => {
+
+      let __result = async {
+      Ok(mgr.get_site_adapters().await)
+      }.await;
+      web_result_to_value(__result)
+    }
+    "save_site_adapter_overrides" => {
+      let raw_json = web_arg_str(args, "rawJson")?;
+      let __result = async {
+      mgr.save_site_adapter_overrides(raw_json).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "reset_site_adapter_overrides" => {
+
+      let __result = async {
+      mgr.reset_site_adapter_overrides().await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "check_for_updates" => {
+
+      let __result = async {
+      updater::check_for_updates(&app).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "get_community_qr" => {
+      let force = web_arg_opt_bool(args, "force");
+      let __result = async {
+      updater::fetch_community_qr(force.unwrap_or(false)).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    _ => Err(format!(
+      "命令 {cmd} 在网页版暂不支持，请回桌面版操作"
+    )),
+  }
+}
+
 pub fn run() {
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {

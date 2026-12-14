@@ -1523,4 +1523,10 @@ export const english = {
   "点标题行「重新嵌入」重试，或在独立窗口里继续使用。": "Click Re-embed in the title bar to retry, or keep using the separate window.",
   "环境在独立窗口中运行，点标题行「重新嵌入」收回叠号。": "The profile is running in a separate window. Click Re-embed in the title bar to bring it back into Diehao.",
   "环境窗口内嵌后会显示在这里；没出现时点标题行「重新嵌入」，或在独立窗口里继续使用。": "The profile window will appear here once embedded. If it doesn't, click Re-embed in the title bar or keep using the separate window.",
+  "在浏览器打开完整镜像": "Open full mirror in browser",
+  "打开状态面板": "Open status panel",
+  "谷歌浏览器打开 http://127.0.0.1:{0}/ 即完整镜像界面（点「在浏览器打开完整镜像」自动带令牌），状态面板在 /console。只监听本机，不对局域网开放；改开关/端口点「应用并启停」或保存设置即时生效。": "Open http://127.0.0.1:{0}/ in Chrome for the full mirror UI (the button fills the token automatically); the status panel lives at /console. Loopback only, not exposed to LAN; toggle/port changes apply via Apply & start/stop or saving settings.",
+  "网页版无法内嵌账号网页（桌面版的隔离 WebView 不在浏览器里）。": "The web version cannot embed the account web page (the desktop isolated WebView does not exist in a browser).",
+  "可在新标签打开官网页面（不带叠号的账号隔离与代理），或回桌面版使用完整功能；轻量协议账号与群聊在网页版可直接用。": "Open the official site in a new tab (without Diehao account isolation/proxy), or use the desktop app for full features; lightweight-protocol accounts and group chats work directly in the web version.",
+  "在新标签打开": "Open in new tab",
 } as const;

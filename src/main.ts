@@ -1,6 +1,5 @@
 /// <reference types="vite/client" />
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { invoke, isWebMirror, listen } from "./tauri-bridge";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
@@ -4316,7 +4315,7 @@ function renderDesktopDetailDrawer(
 }
 
 function renderWindowsCaptionControls(platform: ManagerSnapshot["platform"]): string {
-  if (platform !== "windows") return "";
+  if (isWebMirror || platform !== "windows") return "";
   return `
     <div class="wx-win-controls">
       <button id="win-minimize-btn" class="wx-win-btn" title="${tHtml("最小化")}" aria-label="${tHtml("最小化")}" type="button">${ICON_WIN_MIN}</button>
@@ -4348,6 +4347,7 @@ function renderDesktopStageArea(
   // AliasMode 内嵌账号：与网页账号共用账号标题行，内嵌按钮放标题行右侧空位，
   // 与窗口控制按钮同行内联（旧顶部条会被最小化/最大化/关闭绝对定位挡住）。
   const isAliasmodeEmbedStage =
+    !isWebMirror &&
     !isGroupsView &&
     Boolean(activeAcc) &&
     isAliasmodeAccount(activeAcc) &&
@@ -4439,7 +4439,15 @@ function renderDesktopStageArea(
           </div>
         </header>
         <div class="wx-stage-split">
-          <div class="wx-webview-mount-hole"></div>
+          ${
+            isWebMirror
+              ? `<div class="wx-webview-mount-hole" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center">
+                   <div>${tHtml("网页版无法内嵌账号网页（桌面版的隔离 WebView 不在浏览器里）。")}</div>
+                   <div class="modal-hint">${tHtml("可在新标签打开官网页面（不带叠号的账号隔离与代理），或回桌面版使用完整功能；轻量协议账号与群聊在网页版可直接用。")}</div>
+                   <a class="btn" href="${escapeHtml(prov.entryUrl || prov.homepageUrl)}" target="_blank" rel="noopener noreferrer">${tHtml("在新标签打开")}</a>
+                 </div>`
+              : `<div class="wx-webview-mount-hole"></div>`
+          }
           ${drawerOpen ? renderDesktopDetailDrawer(state, provider, false) : ""}
         </div>
       </main>
@@ -6764,11 +6772,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <input id="modal-web-console-token-input" class="modal-input" readonly value="${escapeHtml(modal.webConsoleStatus?.token || "")}" placeholder="${tHtml("启用后自动生成")}" autocomplete="off" spellcheck="false" />
         <div class="mcp-btn-row">
           <button id="modal-web-console-apply-btn" class="btn mini-test-btn" type="button" ${saving || modal.webConsoleSaving ? "disabled" : ""}>${modal.webConsoleSaving ? t("应用中...") : t("应用并启停")}</button>
-          <button id="modal-web-console-open-btn" class="btn mini-test-btn" type="button" ${saving || modal.webConsoleSaving || !modal.webConsoleStatus?.running ? "disabled" : ""}>${tHtml("在浏览器打开")}</button>
+          <button id="modal-web-console-open-btn" class="btn mini-test-btn" type="button" ${saving || modal.webConsoleSaving || !modal.webConsoleStatus?.running ? "disabled" : ""}>${tHtml("在浏览器打开完整镜像")}</button>
+          <button id="modal-web-console-open-panel-btn" class="btn mini-test-btn" type="button" ${saving || modal.webConsoleSaving || !modal.webConsoleStatus?.running ? "disabled" : ""}>${tHtml("打开状态面板")}</button>
           <button id="modal-web-console-copy-token-btn" class="btn mini-test-btn" type="button" ${saving || !modal.webConsoleStatus?.token ? "disabled" : ""}>${tHtml("复制令牌")}</button>
           <button id="modal-web-console-reset-token-btn" class="btn mini-test-btn" type="button" ${saving || modal.webConsoleSaving ? "disabled" : ""}>${tHtml("重置令牌")}</button>
         </div>
-        <div class="modal-hint">${tHtml("谷歌浏览器打开 http://127.0.0.1:{0}/#overview 即可（点「在浏览器打开」自动带令牌）。只监听本机，不对局域网开放；改开关/端口点「应用并启停」或保存设置即时生效。", String(modal.webConsolePort))}</div>
+        <div class="modal-hint">${tHtml("谷歌浏览器打开 http://127.0.0.1:{0}/ 即完整镜像界面（点「在浏览器打开完整镜像」自动带令牌），状态面板在 /console。只监听本机，不对局域网开放；改开关/端口点「应用并启停」或保存设置即时生效。", String(modal.webConsolePort))}</div>
         ${modal.webConsoleStatus?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(modal.webConsoleStatus.lastError)}</div>` : ""}
         ${modal.webConsoleMessage ? `<div class="modal-hint">${escapeHtml(modal.webConsoleMessage)}</div>` : ""}
       </div>

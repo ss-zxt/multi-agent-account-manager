@@ -228,6 +228,29 @@ fn discovered_cache() -> &'static std::sync::Mutex<Option<(String, String)>> {
   CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// 上次成功读到的环境数（按实际接口地址），user/list 暂时失败时兜底显示。
+fn profile_count_cache(
+) -> &'static std::sync::Mutex<Option<(String, usize)>> {
+  static CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(String, usize)>>,
+  > = std::sync::OnceLock::new();
+  CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn last_known_profile_count(base: &str) -> Option<usize> {
+  let guard = profile_count_cache().lock().ok()?;
+  match &*guard {
+    Some((b, n)) if b == base => Some(*n),
+    _ => None,
+  }
+}
+
+fn set_last_known_profile_count(base: &str, count: usize) {
+  if let Ok(mut guard) = profile_count_cache().lock() {
+    *guard = Some((base.to_string(), count));
+  }
+}
+
 fn cached_resolved_base(configured: &str) -> Option<String> {
   let guard = discovered_cache()
     .lock()
@@ -322,7 +345,17 @@ async fn call_with_discovery(
 
 fn parse_profiles(data: &serde_json::Value) -> Vec<AliasmodeProfile> {
   let mut profiles = Vec::new();
-  if let Some(list) = data.get("list").and_then(|v| v.as_array()) {
+  let list = data
+    .get("list")
+    .and_then(|v| v.as_array())
+    .or_else(|| data.as_array())
+    .or_else(|| {
+      data
+        .get("data")
+        .and_then(|d| d.get("list"))
+        .and_then(|v| v.as_array())
+    });
+  if let Some(list) = list {
     for item in list {
       let user_id = item
         .get("user_id")
@@ -409,9 +442,31 @@ pub async fn status(api_base: &str) -> AliasmodeStatus {
   match resolved {
     Some(base) => {
       cache_resolved_base(&configured, &base);
-      let count = match call(&base, "/api/v1/user/list", &[("page_size", "100")]).await {
-        Ok(data) => parse_profiles(&data).len(),
-        Err(_) => 0,
+      // 环境数：user/list 在控制台 5 秒轮询+账号页并发查询时偶发超时/被限流，
+      // 旧逻辑失败直接报 0（实测已连接却显示 0 个环境）。改为重试一次，
+      // 仍失败则用上次成功数缓存，不把暂时失败误报成 0。
+      let mut count: Option<usize> = None;
+      for _ in 0..2 {
+        match call(
+          &base,
+          "/api/v1/user/list",
+          &[("page", "1"), ("page_size", "100")],
+        )
+        .await
+        {
+          Ok(data) => {
+            count = Some(parse_profiles(&data).len());
+            break;
+          }
+          Err(_) => continue,
+        }
+      }
+      let count = match count {
+        Some(n) => {
+          set_last_known_profile_count(&base, n);
+          n
+        }
+        None => last_known_profile_count(&base).unwrap_or(0),
       };
       let auto_discovered = base != configured;
       AliasmodeStatus {
