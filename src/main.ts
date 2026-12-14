@@ -72,6 +72,7 @@ import type {
   ProviderId,
   ProviderInfo,
   ProxyPool,
+  ProxyIpQuality,
   ProxyTestResult,
   QuotaDetail,
   ScanQrResult,
@@ -98,6 +99,9 @@ type AccountDraft = {
   proxyTesting?: boolean;
   proxyRotating?: boolean;
   proxyTestResult?: ProxyTestResult | null;
+  proxyQualityTesting?: boolean;
+  proxyIpQuality?: ProxyIpQuality | null;
+  proxyIpQualityError?: string;
   confirmClear?: boolean;
   lightweightChat?: boolean;
   runMode?: "web" | "lightweight" | "aliasmode";
@@ -117,6 +121,49 @@ const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
   { label: "上海", value: "Asia/Shanghai" },
   { label: "UTC", value: "UTC" },
 ];
+
+
+function renderProxyIpQualityPanel(q: ProxyIpQuality): string {
+  const riskClass = q.riskLevel === "高" ? "err" : q.riskLevel === "中" ? "warn" : "ok";
+  const flag = (v: boolean | null) => (v === null ? t("未知") : v ? t("是") : t("否"));
+  const geo = [q.country, q.region, q.city].filter(Boolean).join(" · ");
+  const rows: Array<[string, string]> = [
+    [t("出口 IP"), q.exitIp ?? t("未知")],
+    [t("地理位置"), geo || t("未知")],
+    [t("出口时区"), q.timezone ?? t("未知")],
+    ["ISP", q.isp ?? t("未知")],
+    [t("组织"), q.org ?? t("未知")],
+    ["ASN", q.asn ?? t("未知")],
+    [t("线路类型"), t(q.lineType)],
+    [t("公司类型"), q.companyType ?? t("未知")],
+    [
+      t("风险标记"),
+      `VPN ${flag(q.isVpn)} · ${t("代理")} ${flag(q.isProxy)} · Tor ${flag(q.isTor)} · ${t("机房")} ${flag(q.isHosting === true || q.isDatacenter === true ? true : q.isHosting === false && q.isDatacenter === false ? false : q.isHosting ?? q.isDatacenter)} · ${t("移动")} ${flag(q.isMobile)}`,
+    ],
+    [t("反向 DNS"), q.reverseDns ?? t("无")],
+  ];
+  if (q.routeLabel) rows.unshift([t("命中线路"), q.routeLabel]);
+  return `
+    <div class="proxy-test-box ip-quality-box ${riskClass}">
+      <div class="ip-quality-head">
+        <span class="ip-quality-badge ${riskClass}">${escapeHtml(t(q.conclusion))}</span>
+        <span class="ip-quality-sources">${tHtml("数据来源：{0}", escapeHtml(q.sources.join(" / ")))}</span>
+      </div>
+      <div class="ip-quality-grid">
+        ${rows
+          .map(
+            ([k, v]) =>
+              `<div class="ip-quality-row"><span class="ip-quality-key">${escapeHtml(k)}</span><span class="ip-quality-val">${escapeHtml(v)}</span></div>`
+          )
+          .join("")}
+      </div>
+      ${
+        q.riskReasons.length > 0
+          ? `<div class="ip-quality-reasons">${tHtml("风险原因：")}${q.riskReasons.map((r) => escapeHtml(t(r))).join("；")}</div>`
+          : `<div class="ip-quality-reasons">${tHtml("未发现风险标记")}</div>`
+      }
+    </div>`;
+}
 
 type ProxyPoolNodeTestResult = {
   nodeId?: string;
@@ -6774,6 +6821,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ? t("备注名称（留空则自动获取登录邮箱）")
       : t("备注名称（留空保留原备注）");
     const testRes = modal.proxyTestResult;
+    const proxyQualityTesting = Boolean(modal.proxyQualityTesting);
+    const ipQuality = modal.proxyIpQuality ?? null;
+    const ipQualityError = modal.proxyIpQualityError;
     const proxyRotating = Boolean(modal.proxyRotating);
     const renameAcc = modal.kind === "rename" ? modal.account : null;
     const currentAcc = renameAcc
@@ -6838,6 +6888,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     </select>
                     ${!creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
                     <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
+                    <button id="proxy-ip-quality-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating || proxyQualityTesting ? "disabled" : ""}>${proxyQualityTesting ? t("检测中…") : t("IP 质量")}</button>
                   </div>
                 `
                 : `
@@ -6846,6 +6897,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="${tHtml("http:// / https:// / socks5://user:pass@ip:port")}" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
                     ${!creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
                     <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
+                    <button id="proxy-ip-quality-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating || proxyQualityTesting ? "disabled" : ""}>${proxyQualityTesting ? t("检测中…") : t("IP 质量")}</button>
                   </div>
                   ${
                     !isMobilePlatform(state.platform)
@@ -6869,6 +6921,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 `
             }
             ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(testRes.message)}</div>` : ""}
+            ${ipQuality ? renderProxyIpQualityPanel(ipQuality) : ""}
+            ${ipQualityError ? `<div class="proxy-test-box err">${escapeHtml(ipQualityError)}</div>` : ""}
             <div class="modal-hint">${
               selectedPool
                 ? tHtml("固定节点后该账号优先走所选节点；若全部池节点挂掉则拦截直连。点击「测速查IP」可实时验证命中节点与出口 IP。")
@@ -18251,6 +18305,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.proxyPoolIdDraft = (ev.currentTarget as HTMLSelectElement).value;
     modal.proxyPoolNodeIdDraft = "";
     modal.proxyTestResult = null;
+    modal.proxyIpQuality = null;
+    modal.proxyIpQualityError = undefined;
     modal.error = undefined;
     render();
   });
@@ -18259,6 +18315,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     modal.proxyPoolNodeIdDraft = (ev.currentTarget as HTMLSelectElement).value;
     modal.proxyTestResult = null;
+    modal.proxyIpQuality = null;
+    modal.proxyIpQualityError = undefined;
     modal.error = undefined;
     render();
   });
@@ -18267,6 +18325,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     modal.proxyViaRelayDraft = (ev.currentTarget as HTMLInputElement).checked;
     modal.proxyTestResult = null;
+    modal.proxyIpQuality = null;
+    modal.proxyIpQualityError = undefined;
     modal.error = undefined;
     render();
   });
@@ -18337,6 +18397,43 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     } finally {
       currentModal.proxyTesting = false;
+      if (modal === currentModal) {
+        render();
+      }
+    }
+  });
+
+
+  document.querySelector("#proxy-ip-quality-btn")?.addEventListener("click", async () => {
+    const currentModal = modal;
+    if (currentModal.kind !== "add" && currentModal.kind !== "rename") return;
+    if (currentModal.saving || currentModal.proxyTesting || currentModal.proxyQualityTesting) return;
+    const pid =
+      currentModal.kind === "add" ? currentModal.providerId : currentModal.account.providerId;
+    currentModal.proxyQualityTesting = true;
+    currentModal.proxyIpQuality = null;
+    currentModal.proxyIpQualityError = undefined;
+    currentModal.error = undefined;
+    render();
+    try {
+      const res = await invoke<ProxyIpQuality>("proxy_ip_quality", {
+        providerId: pid,
+        proxyUrl: currentModal.proxyDraft.trim(),
+        accountUuid: currentModal.kind === "rename" ? currentModal.account.uuid : null,
+        proxyPoolId: currentModal.proxyPoolIdDraft.trim() || null,
+        proxyPoolNodeId: currentModal.proxyPoolNodeIdDraft.trim() || null,
+        proxyViaRelay: Boolean(currentModal.proxyViaRelayDraft),
+        timezone: currentModal.timezoneDraft.trim() || null,
+      });
+      if (modal === currentModal) {
+        currentModal.proxyIpQuality = res;
+      }
+    } catch (err) {
+      if (modal === currentModal) {
+        currentModal.proxyIpQualityError = String(err);
+      }
+    } finally {
+      currentModal.proxyQualityTesting = false;
       if (modal === currentModal) {
         render();
       }
@@ -20088,6 +20185,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           if (input.id === "modal-proxy-input") {
             modal.proxyDraft = input.value;
             modal.proxyTestResult = null;
+            modal.proxyIpQuality = null;
+            modal.proxyIpQualityError = undefined;
             document.querySelector("#proxy-test-result")?.remove();
           } else if (input.id === "modal-timezone-input") {
             modal.timezoneDraft = input.value;

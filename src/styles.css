@@ -2503,6 +2503,66 @@ body,
   color: #b91c1c;
 }
 
+
+.proxy-test-box.warn {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+}
+
+.ip-quality-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.ip-quality-badge {
+  font-weight: 700;
+  font-size: 12.5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+}
+
+.ip-quality-badge.warn {
+  background: rgba(245, 158, 11, 0.2);
+}
+
+.ip-quality-badge.err {
+  background: rgba(239, 68, 68, 0.16);
+}
+
+.ip-quality-sources {
+  opacity: 0.75;
+  font-size: 11px;
+}
+
+.ip-quality-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px 14px;
+}
+
+.ip-quality-row {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ip-quality-key {
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.ip-quality-val {
+  word-break: break-all;
+}
+
+.ip-quality-reasons {
+  margin-top: 6px;
+}
+
 .btn.danger-outline {
   color: var(--danger);
   border-color: #fecaca;
@@ -3383,6 +3443,12 @@ body,
   background: rgba(239, 68, 68, 0.16);
   border-color: rgba(248, 113, 113, 0.35);
   color: #fca5a5;
+}
+
+:root[data-theme="dark"] .proxy-test-box.warn {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: #fcd34d;
 }
 
 :root[data-theme="dark"] .download-toast {

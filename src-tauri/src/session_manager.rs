@@ -8441,6 +8441,141 @@ impl SessionManager {
     Ok(result)
   }
 
+
+  /// 出口 IP 质量详细检测：出口解析与 test_account_proxy 完全一致
+  /// （代理池指定/分散节点、全局前置中转链、独立代理模板），
+  /// 保证检测的是该账号实际出口。
+  #[allow(clippy::too_many_arguments)]
+  pub async fn proxy_ip_quality(
+    &self,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_proxy_url: &str,
+    account_uuid: Option<&str>,
+    proxy_pool_id: Option<&str>,
+    proxy_pool_node_id: Option<&str>,
+    proxy_via_relay: Option<bool>,
+    draft_timezone: Option<&str>,
+  ) -> Result<platform::ProxyIpQuality, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+
+    // 账号时区：优先弹窗里正在编辑的草稿，空则取账号记录，仍空则跳过时区比对。
+    let account_timezone = {
+      let draft = draft_timezone.map(str::trim).filter(|s| !s.is_empty());
+      match draft {
+        Some(tz) => Some(tz.to_string()),
+        None => {
+          let locked = self.inner.lock().await;
+          account_uuid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|uid| {
+              locked
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.provider_id == provider_id && a.uuid == uid)
+            })
+            .and_then(|a| a.timezone.clone())
+            .map(|tz| tz.trim().to_string())
+            .filter(|tz| !tz.is_empty())
+        }
+      }
+    };
+
+    let clean_pool_id = proxy_pool_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pool_id) = clean_pool_id {
+      let pool_probe = {
+        let locked = self.inner.lock().await;
+        let probe_uuid = account_uuid
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .unwrap_or("probe000");
+        let account = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == provider_id && a.uuid == probe_uuid);
+        let resolved = Self::resolve_account_pool_route_candidates(
+          &locked.store,
+          pool_id,
+          probe_uuid,
+          provider_id.as_str(),
+          account.map(|a| a.alias.as_str()),
+          account.and_then(|a| a.proxy_session_nonce.as_deref()),
+          proxy_pool_node_id,
+          true,
+        )?;
+        let Some((pool_name, candidates, active_idx, pinned, _dynamic_rotating)) = resolved
+        else {
+          return Err("所选代理池内没有可用节点（如已勾选订阅节点请先保存代理池）".to_string());
+        };
+        let (_, node_name, candidate_url) = candidates[active_idx].clone();
+        (pool_name, node_name, pinned, candidate_url)
+      };
+      let (pool_name, node_name, pinned, candidate_url) = pool_probe;
+      let mut result = platform::probe_proxy_ip_quality(
+        &candidate_url.to_string(),
+        account_timezone.as_deref(),
+      )
+      .await?;
+      result.route_label = Some(format!(
+        "池「{}」· {} ({})",
+        pool_name,
+        node_name,
+        if pinned { "固定" } else { "自动" }
+      ));
+      return Ok(result);
+    }
+
+    let resolved = {
+      let locked = self.inner.lock().await;
+      let acc_match = account_uuid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|uid| {
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == provider_id && a.uuid == uid)
+        });
+      platform::resolve_proxy_url_template_with_session(
+        raw_proxy_url,
+        provider_id.as_str(),
+        acc_match.map(|a| a.uuid.as_str()).unwrap_or("probe000"),
+        acc_match.map(|a| a.alias.as_str()).or(Some("probe")),
+        acc_match.and_then(|a| a.proxy_session_nonce.as_deref()),
+        true,
+      )
+    };
+
+    if proxy_via_relay.unwrap_or(false) && !resolved.trim().is_empty() {
+      let (relay_spec, enable_ipv6) = {
+        let locked = self.inner.lock().await;
+        (
+          crate::mihomo_sidecar::resolve_relay_outbound(
+            &locked.store.settings.relay_proxy,
+            &locked.store.proxy_pools,
+          ),
+          locked.store.settings.relay_proxy.enable_ipv6,
+        )
+      };
+      let relay_spec =
+        relay_spec.ok_or_else(|| "请先在「代理池」中启用并配置全局前置线路代理".to_string())?;
+      return crate::mihomo_sidecar::probe_chained_ip_quality_temp(
+        app,
+        &relay_spec,
+        &resolved,
+        enable_ipv6,
+        account_timezone.as_deref(),
+      )
+      .await;
+    }
+
+    platform::probe_proxy_ip_quality(&resolved, account_timezone.as_deref()).await
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub async fn update_account_settings(
     self: &Arc<Self>,

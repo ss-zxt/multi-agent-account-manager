@@ -4036,12 +4036,401 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
   None
 }
 
+
+/// 出口 IP 质量详细检测结果（家宽/机房判定 + 风险标记）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyIpQuality {
+  pub exit_ip: Option<String>,
+  pub country: Option<String>,
+  pub region: Option<String>,
+  pub city: Option<String>,
+  pub timezone: Option<String>,
+  pub isp: Option<String>,
+  pub org: Option<String>,
+  pub asn: Option<String>,
+  pub reverse_dns: Option<String>,
+  pub is_mobile: Option<bool>,
+  pub is_proxy: Option<bool>,
+  pub is_vpn: Option<bool>,
+  pub is_tor: Option<bool>,
+  pub is_hosting: Option<bool>,
+  pub is_datacenter: Option<bool>,
+  pub company_type: Option<String>,
+  /// 家宽 / 机房 / 移动 / 未知
+  pub line_type: String,
+  /// 低 / 中 / 高
+  pub risk_level: String,
+  pub risk_reasons: Vec<String>,
+  /// 一句话结论，如「家宽 · 低风险」
+  pub conclusion: String,
+  /// 成功返回的数据源名
+  pub sources: Vec<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub route_label: Option<String>,
+}
+
+/// 判定输入（纯函数入参，便于单测）。
+#[derive(Debug, Default, Clone)]
+pub struct IpQualityFlags {
+  pub is_mobile: Option<bool>,
+  pub is_proxy: Option<bool>,
+  pub is_vpn: Option<bool>,
+  pub is_tor: Option<bool>,
+  pub is_hosting: Option<bool>,
+  pub is_datacenter: Option<bool>,
+  pub company_type: Option<String>,
+  pub ip_timezone: Option<String>,
+  pub account_timezone: Option<String>,
+}
+
+/// 线路类型 + 风险判定（纯函数）。
+/// 返回 (line_type, risk_level, risk_reasons, conclusion)。
+pub fn judge_ip_quality(flags: &IpQualityFlags) -> (String, String, Vec<String>, String) {
+  let hosting = flags.is_hosting == Some(true) || flags.is_datacenter == Some(true);
+  let company = flags
+    .company_type
+    .as_deref()
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
+  let line_type = if hosting {
+    "机房"
+  } else if flags.is_mobile == Some(true) || company == "mobile" {
+    "移动"
+  } else if company == "isp" {
+    "家宽"
+  } else if flags.is_hosting == Some(false)
+    && flags.is_datacenter != Some(true)
+    && flags.is_proxy != Some(true)
+    && flags.is_vpn != Some(true)
+  {
+    // ip-api 明确说非 hosting 且无代理/VPN 标记时，按家宽倾向判定。
+    "家宽"
+  } else {
+    "未知"
+  }
+  .to_string();
+
+  let mut reasons: Vec<String> = Vec::new();
+  let mut score: u32 = 0;
+  if hosting {
+    reasons.push("机房 IP（hosting/datacenter）".to_string());
+    score += 2;
+  }
+  if flags.is_vpn == Some(true) {
+    reasons.push("被标记为 VPN".to_string());
+    score += 2;
+  }
+  if flags.is_proxy == Some(true) {
+    reasons.push("被标记为代理".to_string());
+    score += 1;
+  }
+  if flags.is_tor == Some(true) {
+    reasons.push("Tor 出口节点".to_string());
+    score += 3;
+  }
+  if let (Some(ip_tz), Some(acc_tz)) = (
+    flags.ip_timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    flags
+      .account_timezone
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty()),
+  ) {
+    if !ip_tz.eq_ignore_ascii_case(acc_tz) {
+      reasons.push(format!("出口时区 {ip_tz} 与账号自定义时区 {acc_tz} 不一致"));
+      score += 1;
+    }
+  }
+  if line_type == "未知" {
+    reasons.push("数据源不足，无法判定线路类型".to_string());
+    score += 1;
+  }
+
+  let risk_level = if score >= 3 {
+    "高"
+  } else if score >= 1 {
+    "中"
+  } else {
+    "低"
+  }
+  .to_string();
+  let conclusion = format!("{line_type} · {risk_level}风险");
+  (line_type, risk_level, reasons, conclusion)
+}
+
+fn json_str(v: &serde_json::Value, path: &[&str]) -> Option<String> {
+  let mut cur = v;
+  for key in path {
+    cur = cur.get(key)?;
+  }
+  match cur {
+    serde_json::Value::String(s) => {
+      let t = s.trim();
+      if t.is_empty() {
+        None
+      } else {
+        Some(t.to_string())
+      }
+    }
+    serde_json::Value::Number(n) => Some(n.to_string()),
+    _ => None,
+  }
+}
+
+fn json_bool(v: &serde_json::Value, path: &[&str]) -> Option<bool> {
+  let mut cur = v;
+  for key in path {
+    cur = cur.get(key)?;
+  }
+  cur.as_bool()
+}
+
+async fn fetch_ip_quality_json(
+  client: &reqwest::Client,
+  url: &str,
+) -> Option<serde_json::Value> {
+  let resp = client.get(url).send().await.ok()?;
+  if !resp.status().is_success() {
+    return None;
+  }
+  resp.json::<serde_json::Value>().await.ok()
+}
+
+/// 通过指定代理（空 = 系统直连）查询出口 IP 质量详情。
+/// 数据源：ip-api.com + ipapi.is 并行，基础字段缺失时 ipwho.is 兜底；
+/// 任一源失败不影响整体，全部失败才报错。
+pub async fn probe_proxy_ip_quality(
+  raw_proxy: &str,
+  account_timezone: Option<&str>,
+) -> Result<ProxyIpQuality, String> {
+  let proxy_opt = parse_account_proxy(raw_proxy)?;
+  let mut builder = new_reqwest_client_builder()
+    .user_agent("curl/8.7.1")
+    .connect_timeout(std::time::Duration::from_secs(4))
+    .timeout(std::time::Duration::from_secs(8))
+    .pool_max_idle_per_host(2);
+  if let Some(ref proxy_url) = proxy_opt {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
+    let proxy = reqwest::Proxy::all(effective.as_str())
+      .map_err(|e| format!("构造代理客户端失败: {e}"))?;
+    builder = builder.proxy(proxy);
+  }
+  let client = builder
+    .build()
+    .map_err(|e| format!("初始化 IP 质量检测客户端失败: {e}"))?;
+
+  let (ip_api, ipapi_is) = tokio::join!(
+    fetch_ip_quality_json(
+      &client,
+      "http://ip-api.com/json/?fields=status,country,regionName,city,timezone,isp,org,as,reverse,mobile,proxy,hosting,query",
+    ),
+    fetch_ip_quality_json(&client, "https://ipapi.is/json/"),
+  );
+  // ip-api 失败状态（status=fail）视为无数据。
+  let ip_api = ip_api.filter(|v| {
+    v.get("status").and_then(|s| s.as_str()) != Some("fail")
+  });
+
+  let mut sources: Vec<String> = Vec::new();
+  if ip_api.is_some() {
+    sources.push("ip-api.com".to_string());
+  }
+  if ipapi_is.is_some() {
+    sources.push("ipapi.is".to_string());
+  }
+
+  let mut q = ProxyIpQuality {
+    exit_ip: None,
+    country: None,
+    region: None,
+    city: None,
+    timezone: None,
+    isp: None,
+    org: None,
+    asn: None,
+    reverse_dns: None,
+    is_mobile: None,
+    is_proxy: None,
+    is_vpn: None,
+    is_tor: None,
+    is_hosting: None,
+    is_datacenter: None,
+    company_type: None,
+    line_type: String::new(),
+    risk_level: String::new(),
+    risk_reasons: Vec::new(),
+    conclusion: String::new(),
+    sources: Vec::new(),
+    route_label: None,
+  };
+
+  if let Some(v) = &ip_api {
+    q.exit_ip = json_str(v, &["query"]);
+    q.country = json_str(v, &["country"]);
+    q.region = json_str(v, &["regionName"]);
+    q.city = json_str(v, &["city"]);
+    q.timezone = json_str(v, &["timezone"]);
+    q.isp = json_str(v, &["isp"]);
+    q.org = json_str(v, &["org"]);
+    q.asn = json_str(v, &["as"]);
+    q.reverse_dns = json_str(v, &["reverse"]);
+    q.is_mobile = json_bool(v, &["mobile"]);
+    q.is_proxy = json_bool(v, &["proxy"]);
+    q.is_hosting = json_bool(v, &["hosting"]);
+  }
+  if let Some(v) = &ipapi_is {
+    // ipapi.is 结构：{ip, location:{country,state,city,timezone},
+    //   asn:{asn,org,type}, company:{name,type},
+    //   is_mobile/is_vpn/is_proxy/is_tor/is_datacenter}
+    q.exit_ip = q.exit_ip.or_else(|| json_str(v, &["ip"]));
+    q.country = q
+      .country
+      .or_else(|| json_str(v, &["location", "country"]))
+      .or_else(|| json_str(v, &["country"]));
+    q.region = q
+      .region
+      .or_else(|| json_str(v, &["location", "state"]))
+      .or_else(|| json_str(v, &["region"]));
+    q.city = q
+      .city
+      .or_else(|| json_str(v, &["location", "city"]))
+      .or_else(|| json_str(v, &["city"]));
+    q.timezone = q
+      .timezone
+      .or_else(|| json_str(v, &["location", "timezone"]))
+      .or_else(|| json_str(v, &["timezone"]));
+    q.org = q
+      .org
+      .or_else(|| json_str(v, &["company", "name"]))
+      .or_else(|| json_str(v, &["asn", "org"]));
+    q.isp = q.isp.or_else(|| json_str(v, &["asn", "org"]));
+    q.asn = q.asn.or_else(|| {
+      json_str(v, &["asn", "asn"]).map(|n| {
+        if n.to_ascii_uppercase().starts_with("AS") {
+          n
+        } else {
+          format!("AS{n}")
+        }
+      })
+    });
+    q.company_type = json_str(v, &["company", "type"])
+      .or_else(|| json_str(v, &["asn", "type"]));
+    q.is_mobile = q.is_mobile.or_else(|| json_bool(v, &["is_mobile"]));
+    q.is_proxy = q.is_proxy.or_else(|| json_bool(v, &["is_proxy"]));
+    q.is_vpn = json_bool(v, &["is_vpn"]);
+    q.is_tor = json_bool(v, &["is_tor"]);
+    q.is_datacenter = json_bool(v, &["is_datacenter"])
+      .or_else(|| json_bool(v, &["isDatacenter"]));
+  }
+
+  // 基础字段仍缺失时用 ipwho.is 兜底。
+  if q.exit_ip.is_none() || q.country.is_none() {
+    if let Some(v) = fetch_ip_quality_json(&client, "https://ipwho.is/").await {
+      if v.get("success").and_then(|s| s.as_bool()) != Some(false) {
+        sources.push("ipwho.is".to_string());
+        q.exit_ip = q.exit_ip.or_else(|| json_str(&v, &["ip"]));
+        q.country = q.country.or_else(|| json_str(&v, &["country"]));
+        q.region = q.region.or_else(|| json_str(&v, &["region"]));
+        q.city = q.city.or_else(|| json_str(&v, &["city"]));
+        q.timezone = q
+          .timezone
+          .or_else(|| json_str(&v, &["timezone", "id"]));
+        q.isp = q.isp.or_else(|| json_str(&v, &["connection", "isp"]));
+        q.org = q.org.or_else(|| json_str(&v, &["connection", "org"]));
+        q.asn = q.asn.or_else(|| {
+          json_str(&v, &["connection", "asn"]).map(|n| format!("AS{n}"))
+        });
+      }
+    }
+  }
+
+  if sources.is_empty() || q.exit_ip.is_none() {
+    return Err(
+      "IP 质量检测失败：出口无法访问 ip-api.com / ipapi.is / ipwho.is，请确认代理连通后重试"
+        .to_string(),
+    );
+  }
+  q.sources = sources;
+
+  let flags = IpQualityFlags {
+    is_mobile: q.is_mobile,
+    is_proxy: q.is_proxy,
+    is_vpn: q.is_vpn,
+    is_tor: q.is_tor,
+    is_hosting: q.is_hosting,
+    is_datacenter: q.is_datacenter,
+    company_type: q.company_type.clone(),
+    ip_timezone: q.timezone.clone(),
+    account_timezone: account_timezone.map(|s| s.to_string()),
+  };
+  let (line_type, risk_level, reasons, conclusion) = judge_ip_quality(&flags);
+  q.line_type = line_type;
+  q.risk_level = risk_level;
+  q.risk_reasons = reasons;
+  q.conclusion = conclusion;
+  Ok(q)
+}
+
 #[cfg(mobile)]
 pub use tauri_plugin_account_session as mobile;
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+
+  #[test]
+  fn judge_ip_quality_line_types_and_risk() {
+    // 家宽：company isp、非 hosting、无标记 → 低风险
+    let (line, risk, reasons, conclusion) = judge_ip_quality(&IpQualityFlags {
+      is_hosting: Some(false),
+      is_proxy: Some(false),
+      company_type: Some("isp".to_string()),
+      ..Default::default()
+    });
+    assert_eq!(line, "家宽");
+    assert_eq!(risk, "低");
+    assert!(reasons.is_empty());
+    assert_eq!(conclusion, "家宽 · 低风险");
+
+    // 机房 + VPN → 高风险
+    let (line, risk, reasons, _) = judge_ip_quality(&IpQualityFlags {
+      is_datacenter: Some(true),
+      is_vpn: Some(true),
+      company_type: Some("hosting".to_string()),
+      ..Default::default()
+    });
+    assert_eq!(line, "机房");
+    assert_eq!(risk, "高");
+    assert_eq!(reasons.len(), 2);
+
+    // 移动线路
+    let (line, risk, _, _) = judge_ip_quality(&IpQualityFlags {
+      is_mobile: Some(true),
+      is_hosting: Some(false),
+      ..Default::default()
+    });
+    assert_eq!(line, "移动");
+    assert_eq!(risk, "低");
+
+    // 时区不一致 → 中风险并给出原因
+    let (_, risk, reasons, _) = judge_ip_quality(&IpQualityFlags {
+      is_hosting: Some(false),
+      company_type: Some("isp".to_string()),
+      ip_timezone: Some("Asia/Tokyo".to_string()),
+      account_timezone: Some("America/Phoenix".to_string()),
+      ..Default::default()
+    });
+    assert_eq!(risk, "中");
+    assert!(reasons.iter().any(|r| r.contains("时区")));
+
+    // 无任何数据 → 未知 + 中风险
+    let (line, risk, _, _) = judge_ip_quality(&IpQualityFlags::default());
+    assert_eq!(line, "未知");
+    assert_eq!(risk, "中");
+  }
 
   #[test]
   fn parse_and_format_account_proxy_rules() {

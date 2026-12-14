@@ -336,6 +336,31 @@ export interface AiReplyNotificationPayload {
   windowFocused?: boolean;
 }
 
+export interface ProxyIpQuality {
+  exitIp: string | null;
+  country: string | null;
+  region: string | null;
+  city: string | null;
+  timezone: string | null;
+  isp: string | null;
+  org: string | null;
+  asn: string | null;
+  reverseDns: string | null;
+  isMobile: boolean | null;
+  isProxy: boolean | null;
+  isVpn: boolean | null;
+  isTor: boolean | null;
+  isHosting: boolean | null;
+  isDatacenter: boolean | null;
+  companyType: string | null;
+  lineType: string;
+  riskLevel: string;
+  riskReasons: string[];
+  conclusion: string;
+  sources: string[];
+  routeLabel?: string;
+}
+
 export interface ProxyTestResult {
   ok: boolean;
   latencyMs: number;

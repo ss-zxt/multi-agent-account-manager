@@ -12,6 +12,7 @@
     "allow-add-account",
     "allow-rename-account",
     "allow-test-account-proxy",
+    "allow-proxy-ip-quality",
     "allow-update-relay-proxy-settings",
     "allow-fetch-subscription-nodes",
     "allow-check-accounts-proxy-health",

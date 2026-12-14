@@ -27,7 +27,7 @@ mod storage;
 mod sync_bundle;
 mod updater;
 
-use platform::ProxyTestResult;
+use platform::{ProxyIpQuality, ProxyTestResult};
 use session_manager::{
   CachedMediaPayload, ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager,
   APP_TITLE,
@@ -1184,6 +1184,38 @@ async fn test_account_proxy(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+    )
+    .await
+}
+
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn proxy_ip_quality(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  proxy_url: String,
+  account_uuid: Option<String>,
+  proxy_pool_id: Option<String>,
+  proxy_pool_node_id: Option<String>,
+  proxy_via_relay: Option<bool>,
+  timezone: Option<String>,
+) -> Result<ProxyIpQuality, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以检测 IP 质量".to_string());
+  }
+  mgr
+    .proxy_ip_quality(
+      &app,
+      &provider_id,
+      &proxy_url,
+      account_uuid.as_deref(),
+      proxy_pool_id.as_deref(),
+      proxy_pool_node_id.as_deref(),
+      proxy_via_relay,
+      timezone.as_deref(),
     )
     .await
 }
@@ -3208,6 +3240,7 @@ pub fn run() {
       add_account,
       rename_account,
       test_account_proxy,
+      proxy_ip_quality,
       update_relay_proxy_settings,
       fetch_subscription_nodes,
       save_proxy_pool,

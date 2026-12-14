@@ -2927,6 +2927,69 @@ mod desktop_runtime {
     Ok(result)
   }
 
+
+  /// 中转链式出口的 IP 质量检测：临时起 mihomo 链式监听，经它查询质量接口。
+  pub async fn probe_chained_ip_quality_temp(
+    app: &AppHandle,
+    relay_spec: &RelayOutboundSpec,
+    landing_url: &str,
+    enable_ipv6: bool,
+    account_timezone: Option<&str>,
+  ) -> Result<crate::platform::ProxyIpQuality, String> {
+    let _ = build_manual_proxy(landing_url, "out_chain_0", Some("__relay__"), None)?;
+    let bin = resolve_mihomo_binary()?;
+    let ports = allocate_free_ports(2)?;
+    let port = ports[0];
+    let controller_port = ports[1];
+    let bypass_iface = if relay_spec.bypass_tun {
+      detect_physical_bypass_interface()
+    } else {
+      None
+    };
+    let chain_spec = ChainedAccountSpec {
+      account_uuid: "probe".to_string(),
+      landing_url: landing_url.to_string(),
+    };
+    let chained = [(port, &chain_spec)];
+    let secret = new_controller_secret();
+    let built = build_mihomo_config(
+      &[],
+      Some(relay_spec),
+      None,
+      &chained,
+      bypass_iface.as_deref(),
+      enable_ipv6,
+      controller_port,
+      &secret,
+    )?;
+    let (work_dir, cfg_path) = write_mihomo_config(app, "mihomo-chain-test", &built.config)?;
+
+    let mut child = match spawn_mihomo_process(&bin, &work_dir, &cfg_path) {
+      Ok(c) => c,
+      Err(err) => {
+        let _ = std::fs::remove_file(&cfg_path);
+        return Err(err);
+      }
+    };
+    if let Err(err) = wait_port_ready(controller_port, &mut child).await {
+      let _ = child.kill();
+      let _ = child.wait();
+      let _ = std::fs::remove_file(&cfg_path);
+      return Err(err);
+    }
+
+    let local_proxy = format!("http://127.0.0.1:{port}");
+    let res = crate::platform::probe_proxy_ip_quality(&local_proxy, account_timezone).await;
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&cfg_path);
+
+    let mut result = res?;
+    result.route_label = Some(format!("中转({}) → 落地代理", relay_spec.label));
+    Ok(result)
+  }
+
   async fn run_mihomo_test_batch(
     app: &AppHandle,
     bin: &PathBuf,
@@ -3092,7 +3155,7 @@ mod desktop_runtime {
 #[allow(unused_imports)]
 pub use desktop_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
-  probe_chained_proxy_temp, shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
+  probe_chained_ip_quality_temp, probe_chained_proxy_temp, shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
 };
 
 #[cfg(mobile)]
@@ -3124,6 +3187,18 @@ pub async fn probe_chained_proxy_temp(
   _entry_url: &str,
   _enable_ipv6: bool,
 ) -> Result<crate::platform::ProxyTestResult, String> {
+  Err("当前平台不支持内置 mihomo 二级链式代理测试".to_string())
+}
+
+
+#[cfg(not(desktop))]
+pub async fn probe_chained_ip_quality_temp(
+  _app: &tauri::AppHandle,
+  _relay_spec: &RelayOutboundSpec,
+  _landing_url: &str,
+  _enable_ipv6: bool,
+  _account_timezone: Option<&str>,
+) -> Result<crate::platform::ProxyIpQuality, String> {
   Err("当前平台不支持内置 mihomo 二级链式代理测试".to_string())
 }
 
