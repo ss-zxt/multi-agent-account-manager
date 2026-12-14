@@ -313,6 +313,128 @@ pub fn normalize_node_proxy(node: &SubscriptionNode) -> Result<Value, String> {
     .ok_or_else(|| format!("节点「{}」是旧版 sing-box 格式且无法转换，请重新拉取订阅", node.name))
 }
 
+/// 校验 clash proxy 必填字段，返回缺失原因（None=可交给 mihomo）。
+/// 单个坏节点会让 mihomo 整进程启动失败，生成配置前先剔除。
+pub fn validate_clash_proxy(raw: &Value) -> Option<String> {
+  let ty = raw
+    .get("type")
+    .and_then(val_as_str)
+    .unwrap_or_default()
+    .to_ascii_lowercase();
+  if ty.is_empty() {
+    return Some("缺 type".to_string());
+  }
+  if matches!(ty.as_str(), "direct" | "reject" | "dns" | "compatible" | "pass") {
+    return None;
+  }
+  let has = |key: &str| match raw.get(key) {
+    Some(Value::String(s)) => !s.trim().is_empty(),
+    Some(Value::Array(a)) => !a.is_empty(),
+    Some(Value::Null) | None => false,
+    Some(_) => true,
+  };
+  let mut missing: Vec<&str> = Vec::new();
+  if ty == "wireguard" {
+    if !has("private-key") {
+      missing.push("private-key");
+    }
+    if !has("ip") && !has("ipv6") {
+      missing.push("ip");
+    }
+    let peer_ok = raw
+      .get("peers")
+      .and_then(|v| v.as_array())
+      .is_some_and(|peers| {
+        peers.iter().any(|p| {
+          p.get("public-key")
+            .and_then(val_as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        })
+      });
+    if !peer_ok && !has("public-key") {
+      missing.push("peers[].public-key");
+    }
+    if !has("server") && !has("peers") {
+      missing.push("server/peers");
+    }
+  } else {
+    if !has("server") {
+      missing.push("server");
+    }
+    if raw.get("port").and_then(val_as_u16).filter(|p| *p > 0).is_none() {
+      missing.push("port");
+    }
+    match ty.as_str() {
+      "ss" | "shadowsocks" => {
+        if !has("cipher") {
+          missing.push("cipher");
+        }
+        if !has("password") {
+          missing.push("password");
+        }
+      }
+      "ssr" | "shadowsocksr" => {
+        for k in ["cipher", "password", "protocol", "obfs"] {
+          if !has(k) {
+            missing.push(k);
+          }
+        }
+      }
+      "vmess" | "vless" => {
+        if !has("uuid") {
+          missing.push("uuid");
+        }
+      }
+      "trojan" | "hysteria" | "hysteria2" | "hy2" | "anytls" => {
+        if !has("password") {
+          missing.push("password");
+        }
+      }
+      "tuic" => {
+        if !has("uuid") {
+          missing.push("uuid");
+        }
+        if !has("password") {
+          missing.push("password");
+        }
+      }
+      "snell" => {
+        if !has("psk") {
+          missing.push("psk");
+        }
+      }
+      "ssh" => {
+        if !has("username") {
+          missing.push("username");
+        }
+      }
+      _ => {}
+    }
+  }
+  if missing.is_empty() {
+    None
+  } else {
+    Some(format!("缺 {}", missing.join("/")))
+  }
+}
+
+/// 节点级校验：normalize 失败或必填字段缺失都算坏节点。
+pub fn validate_node(node: &SubscriptionNode) -> Option<String> {
+  match normalize_node_proxy(node) {
+    Ok(raw) => validate_clash_proxy(&raw),
+    Err(e) => Some(e),
+  }
+}
+
+/// 从 mihomo 启动日志里找出被点名的 proxy 名称（启动失败剔除重试用）。
+pub fn proxy_names_in_log<'a>(log: &str, names: &[&'a str]) -> Vec<&'a str> {
+  names
+    .iter()
+    .copied()
+    .filter(|name| !name.is_empty() && log.contains(name))
+    .collect()
+}
+
 fn singbox_outbound_to_clash(obj: &Value) -> Option<Value> {
   let raw_type = obj.get("type").and_then(val_as_str)?.to_ascii_lowercase();
   let server = obj.get("server").and_then(val_as_str)?;
@@ -2461,6 +2583,17 @@ mod desktop_runtime {
     work_dir: &PathBuf,
     config_path: &PathBuf,
   ) -> Result<Child, String> {
+    // mihomo 日志走 stdout，stdout/stderr 一并落到 work_dir/mihomo.log，
+    // 启动失败时读尾部关键行拼进错误（只 piped stderr 拿不到任何信息）。
+    let log_path = work_dir.join("mihomo.log");
+    let stdout_cfg = std::fs::File::create(&log_path)
+      .map(Stdio::from)
+      .unwrap_or_else(|_| Stdio::null());
+    let stderr_cfg = std::fs::OpenOptions::new()
+      .append(true)
+      .open(&log_path)
+      .map(Stdio::from)
+      .unwrap_or_else(|_| Stdio::null());
     let mut cmd = Command::new(bin);
     cmd
       .arg("-d")
@@ -2468,8 +2601,8 @@ mod desktop_runtime {
       .arg("-f")
       .arg(config_path)
       .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::piped());
+      .stdout(stdout_cfg)
+      .stderr(stderr_cfg);
     #[cfg(windows)]
     {
       use std::os::windows::process::CommandExt;
@@ -2481,20 +2614,43 @@ mod desktop_runtime {
       .map_err(|e| format!("启动 mihomo 内核失败: {e}"))
   }
 
-  async fn wait_port_ready(port: u16, child: &mut Child) -> Result<(), String> {
+  /// 读 mihomo.log 尾部关键行（优先含 error/fatal/level=error 的行）。
+  fn mihomo_log_tail(work_dir: &PathBuf) -> String {
+    let Ok(content) = std::fs::read_to_string(work_dir.join("mihomo.log")) else {
+      return String::new();
+    };
+    let lines: Vec<&str> = content.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let key: Vec<&str> = lines
+      .iter()
+      .copied()
+      .filter(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("error") || low.contains("fatal") || low.contains("level=error")
+      })
+      .collect();
+    let picked: Vec<&str> = if key.is_empty() {
+      lines.iter().copied().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect()
+    } else {
+      key.iter().copied().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect()
+    };
+    picked.join(" | ").chars().take(600).collect()
+  }
+
+  async fn wait_port_ready(
+    port: u16,
+    child: &mut Child,
+    work_dir: &PathBuf,
+  ) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     for _ in 0..25 {
       if let Ok(Some(status)) = child.try_wait() {
-        let mut stderr_msg = String::new();
-        if let Some(mut err) = child.stderr.take() {
-          use std::io::Read;
-          let _ = err.read_to_string(&mut stderr_msg);
-        }
-        let detail = stderr_msg.trim();
+        // 给日志落盘留一瞬
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let detail = mihomo_log_tail(work_dir);
         return Err(if detail.is_empty() {
           format!("mihomo 启动后异常退出 ({status})")
         } else {
-          format!("mihomo 启动失败: {}", detail.chars().take(240).collect::<String>())
+          format!("mihomo 启动失败 ({status}): {detail}")
         });
       }
       if tokio::net::TcpStream::connect(&addr).await.is_ok() {
@@ -2502,7 +2658,12 @@ mod desktop_runtime {
       }
       tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Err("等待 mihomo 本地端口就绪超时".to_string())
+    let detail = mihomo_log_tail(work_dir);
+    Err(if detail.is_empty() {
+      "等待 mihomo 本地端口就绪超时".to_string()
+    } else {
+      format!("等待 mihomo 本地端口就绪超时: {detail}")
+    })
   }
 
   pub fn shutdown_all() {
@@ -2672,6 +2833,9 @@ mod desktop_runtime {
       }
     }
 
+    // 配置不完整的节点先剔除，不让单个坏节点拖死整池 mihomo 启动。
+    flat_items.retain(|(_, node, _)| validate_node(node).is_none());
+
     let relay_spec = resolve_relay_outbound(relay, pools);
     let chained_specs: Vec<ChainedAccountSpec> = if relay_spec.is_some() {
       accounts
@@ -2759,11 +2923,14 @@ mod desktop_runtime {
       }
     }
 
+    let bin = resolve_mihomo_binary()?;
+    // 启动失败按日志点名剔除节点重试一次（attempt 0 失败 -> 剔除 -> attempt 1）。
+    let mut attempt = 0;
+    let (ports, child) = loop {
     let total_ports = flat_items.len()
       + if relay_spec.is_some() { 1 } else { 0 }
       + chained_specs.len()
       + 1; // external-controller
-    let bin = resolve_mihomo_binary()?;
     let ports = allocate_free_ports(total_ports)?;
 
     let pool_ports = &ports[..flat_items.len()];
@@ -2802,11 +2969,34 @@ mod desktop_runtime {
     let (work_dir, cfg_path) = write_mihomo_config(app, "mihomo-runtime", &built.config)?;
 
     let mut child = spawn_mihomo_process(&bin, &work_dir, &cfg_path)?;
-    if let Err(err) = wait_port_ready(controller_port, &mut child).await {
+    if let Err(err) = wait_port_ready(controller_port, &mut child, &work_dir).await {
       let _ = child.kill();
       let _ = child.wait();
-      return Err(err);
+      attempt += 1;
+      if attempt > 1 || flat_items.len() <= 1 {
+        return Err(err);
+      }
+      let names: Vec<&str> = flat_items.iter().map(|(_, n, _)| n.name.as_str()).collect();
+      let blamed = proxy_names_in_log(&err, &names);
+      if blamed.is_empty() {
+        return Err(err);
+      }
+      flat_items.retain(|(_, n, _)| !blamed.contains(&n.name.as_str()));
+      if flat_items.is_empty() && relay_spec.is_none() {
+        return Err(err);
+      }
+      continue;
     }
+    break (ports, child);
+    };
+    let pool_ports = &ports[..flat_items.len()];
+    let relay_port = if relay_spec.is_some() {
+      Some(ports[flat_items.len()])
+    } else {
+      None
+    };
+    let chain_ports = &ports[flat_items.len() + if relay_spec.is_some() { 1 } else { 0 }
+      ..flat_items.len() + if relay_spec.is_some() { 1 } else { 0 } + chained_specs.len()];
 
     let mut next_map: HashMap<String, Vec<PoolLocalNode>> = HashMap::new();
     for ((pid, node, _), port) in flat_items.iter().zip(pool_ports.iter()) {
@@ -2893,7 +3083,7 @@ mod desktop_runtime {
         return Err(err);
       }
     };
-    if let Err(err) = wait_port_ready(controller_port, &mut child).await {
+    if let Err(err) = wait_port_ready(controller_port, &mut child, &work_dir).await {
       let _ = child.kill();
       let _ = child.wait();
       let _ = std::fs::remove_file(&cfg_path);
@@ -2971,7 +3161,7 @@ mod desktop_runtime {
         return Err(err);
       }
     };
-    if let Err(err) = wait_port_ready(controller_port, &mut child).await {
+    if let Err(err) = wait_port_ready(controller_port, &mut child, &work_dir).await {
       let _ = child.kill();
       let _ = child.wait();
       let _ = std::fs::remove_file(&cfg_path);
@@ -3000,6 +3190,9 @@ mod desktop_runtime {
     enable_ipv6: bool,
     account_timezone: Option<&str>,
   ) -> Result<crate::platform::ProxyIpQuality, String> {
+    if let Some(reason) = validate_node(node) {
+      return Err(format!("节点「{}」配置不完整（{reason}）", node.name));
+    }
     let bin = resolve_mihomo_binary()?;
     let ports = allocate_free_ports(2)?;
     let port = ports[0];
@@ -3029,7 +3222,7 @@ mod desktop_runtime {
         return Err(err);
       }
     };
-    if let Err(err) = wait_port_ready(controller_port, &mut child).await {
+    if let Err(err) = wait_port_ready(controller_port, &mut child, &work_dir).await {
       let _ = child.kill();
       let _ = child.wait();
       let _ = std::fs::remove_file(&cfg_path);
@@ -3069,7 +3262,7 @@ mod desktop_runtime {
     let (work_dir, cfg_path) = write_mihomo_config(app, "mihomo-test", &built.config)?;
 
     let mut child = spawn_mihomo_process(bin, &work_dir, &cfg_path)?;
-    if let Err(err) = wait_port_ready(clash_api_port, &mut child).await {
+    if let Err(err) = wait_port_ready(clash_api_port, &mut child, &work_dir).await {
       let _ = child.kill();
       let _ = child.wait();
       let _ = std::fs::remove_file(&cfg_path);
@@ -3181,12 +3374,20 @@ mod desktop_runtime {
     bypass_tun: bool,
     enable_ipv6: bool,
   ) -> Result<Vec<(String, String, Result<(u64, String), String>)>, String> {
-    let active: Vec<&SubscriptionNode> = nodes
-      .iter()
-      .filter(|n| n.enabled)
-      .collect();
+    let mut active: Vec<&SubscriptionNode> = Vec::new();
+    let mut dropped: Vec<(String, String, Result<(u64, String), String>)> = Vec::new();
+    for node in nodes.iter().filter(|n| n.enabled) {
+      match validate_node(node) {
+        Some(reason) => dropped.push((
+          node.id.clone(),
+          format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name),
+          Err(format!("节点配置不完整已剔除（{reason}），未参与测速")),
+        )),
+        None => active.push(node),
+      }
+    }
     if active.is_empty() {
-      return Ok(Vec::new());
+      return Ok(dropped);
     }
 
     let bin = resolve_mihomo_binary()?;
@@ -3195,18 +3396,48 @@ mod desktop_runtime {
     } else {
       None
     };
-    let results =
-      run_mihomo_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6).await?;
+    // 启动失败时按日志点名的节点剔除重试一次，不让单个坏节点拖死整池。
+    let mut attempt = 0;
+    let results = loop {
+      match run_mihomo_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6).await
+      {
+        Ok(r) => break r,
+        Err(err) => {
+          attempt += 1;
+          if attempt > 1 || active.len() <= 1 {
+            return Err(err);
+          }
+          let names: Vec<&str> = active.iter().map(|n| n.name.as_str()).collect();
+          let blamed = proxy_names_in_log(&err, &names);
+          if blamed.is_empty() {
+            return Err(err);
+          }
+          for node in active.iter().filter(|n| blamed.contains(&n.name.as_str())) {
+            dropped.push((
+              node.id.clone(),
+              format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name),
+              Err(format!("mihomo 启动失败点名该节点，已剔除重试: {err}")),
+            ));
+          }
+          active.retain(|n| !blamed.contains(&n.name.as_str()));
+          if active.is_empty() {
+            return Ok(dropped);
+          }
+        }
+      }
+    };
     if bypass_iface.is_some() && results.iter().all(|(_, _, r)| r.is_err()) {
       if let Ok(fallback_results) =
         run_mihomo_test_batch(app, &bin, &active, None, enable_ipv6).await
       {
         if fallback_results.iter().any(|(_, _, r)| r.is_ok()) {
-          return Ok(fallback_results);
+          dropped.extend(fallback_results);
+          return Ok(dropped);
         }
       }
     }
-    Ok(results)
+    dropped.extend(results);
+    Ok(dropped)
   }
 }
 
@@ -3726,5 +3957,45 @@ default            192.168.1.1        UGScIg                en0
       let _ = std::fs::remove_dir_all(&dir);
       assert!(status.success(), "mihomo -t failed for 2-hop chain config");
     }
+  }
+
+  #[test]
+  fn validate_clash_proxy_flags_missing_required_fields() {
+    // anytls 缺 password、wireguard 缺 ip、vless 缺 uuid 都应被剔除
+    assert!(validate_clash_proxy(&json!({
+      "name": "a", "type": "anytls", "server": "x.example.com", "port": 443
+    }))
+    .is_some());
+    assert!(validate_clash_proxy(&json!({
+      "name": "a", "type": "anytls", "server": "x.example.com", "port": 443, "password": "p"
+    }))
+    .is_none());
+    assert!(validate_clash_proxy(&json!({
+      "name": "w", "type": "wireguard", "private-key": "k",
+      "peers": [{ "server": "wg.example.com", "port": 51820, "public-key": "pk" }]
+    }))
+    .is_some());
+    assert!(validate_clash_proxy(&json!({
+      "name": "w", "type": "wireguard", "private-key": "k", "ip": "10.0.0.2/32",
+      "peers": [{ "server": "wg.example.com", "port": 51820, "public-key": "pk" }]
+    }))
+    .is_none());
+    assert!(validate_clash_proxy(&json!({
+      "name": "v", "type": "vless", "server": "x.example.com", "port": 443
+    }))
+    .is_some());
+    assert!(validate_clash_proxy(&json!({
+      "name": "s", "type": "ss", "server": "x.example.com", "port": 8388,
+      "cipher": "aes-256-gcm", "password": "p"
+    }))
+    .is_none());
+  }
+
+  #[test]
+  fn proxy_names_in_log_finds_blamed_nodes() {
+    let log = "level=error msg=\"proxy [入口-日本-2] invalid\"";
+    let names = ["入口-日本-1", "入口-日本-2", "入口-美国-1"];
+    assert_eq!(proxy_names_in_log(log, &names), vec!["入口-日本-2"]);
+    assert!(proxy_names_in_log("all good", &names).is_empty());
   }
 }

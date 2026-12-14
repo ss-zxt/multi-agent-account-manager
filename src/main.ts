@@ -8063,7 +8063,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : null;
     const hasSubLatencies =
       Object.keys(ppModal.subTestMap ?? {}).length > 0 ||
-      Object.keys(currentPoolForStats?.nodeStats ?? {}).length > 0;
+      Object.values(currentPoolForStats?.nodeStats ?? {}).some(
+        (s) => s.latencyOk != null
+      );
     const qualityTesting = Boolean(ppModal.qualityTesting);
     const renderNodeQuality = (nodeId: string) => {
       const fresh = ppModal.qualityMap?.[nodeId];
@@ -16879,20 +16881,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.subNodes = modal.subNodes.map((n) => ({ ...n, enabled: false }));
       render();
     });
+    // 本次测速结果优先，缺失时回退持久化缓存 nodeStats（重开弹窗时延迟来自缓存，
+    // 只读 subTestMap 会把全部取消勾选 / 排序无操作）。
+    const subLatencyOf = (nodeId: string): { ok: boolean; latencyMs: number } | null => {
+      const cur = modal;
+      if (cur.kind !== "proxy-pool") return null;
+      const fresh = cur.subTestMap?.[nodeId];
+      if (fresh) return { ok: fresh.ok, latencyMs: fresh.latencyMs };
+      const pool = cur.poolId
+        ? (state.proxyPools ?? []).find((p) => p.id === cur.poolId)
+        : null;
+      const stat = poolNodeStat(pool, nodeId);
+      if (stat?.latencyOk != null) {
+        return { ok: stat.latencyOk, latencyMs: stat.latencyMs ?? 0 };
+      }
+      return null;
+    };
     document.querySelector("#pool-sub-keep-ok-btn")?.addEventListener("click", () => {
       if (modal.kind !== "proxy-pool") return;
-      const map = modal.subTestMap ?? {};
       modal.subNodes = modal.subNodes.map((n) => ({
         ...n,
-        enabled: Boolean(map[n.id]?.ok),
+        enabled: Boolean(subLatencyOf(n.id)?.ok),
       }));
       render();
     });
     document.querySelector("#pool-sub-sort-btn")?.addEventListener("click", () => {
       if (modal.kind !== "proxy-pool") return;
-      const map = modal.subTestMap ?? {};
       const rank = (n: SubscriptionNode) => {
-        const r = map[n.id];
+        const r = subLatencyOf(n.id);
         if (!r) return Number.MAX_SAFE_INTEGER;
         if (!r.ok) return Number.MAX_SAFE_INTEGER - 1;
         return r.latencyMs;
