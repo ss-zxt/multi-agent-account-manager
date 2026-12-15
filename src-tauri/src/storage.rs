@@ -643,8 +643,8 @@ pub struct AppSettings {
   /// 环境窗口内嵌显示（仅 Windows，默认开，失败自动回退独立窗口）。
   #[serde(default = "default_true")]
   pub aliasmode_embed_window: bool,
-  /// Muse from Meta 扩展：开启后经叠号启动的 AliasMode 环境自动带扩展
-  /// （--load-extension）。默认关；扩展文件装在 app data，各环境登录态隔离。
+  /// Muse from Meta 扩展：开启后启动环境前自动把扩展分配给该环境
+  /// （AliasMode 官方扩展注册表）。默认关；各环境登录态隔离。
   #[serde(default)]
   pub aliasmode_muse_extension: bool,
   #[serde(default)]

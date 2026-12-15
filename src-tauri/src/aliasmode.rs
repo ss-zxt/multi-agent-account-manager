@@ -107,6 +107,12 @@ fn classify_envelope_error(msg: &str) -> String {
     "该环境上次会话还在保存到云端，请稍等片刻再重试".to_string()
   } else if has(&["could not save this profile's session"]) {
     "该环境会话保存失败，浏览器保持打开状态；请到 AliasMode 主窗口再关一次该环境".to_string()
+  } else if has(&["unsafe launch_args", "browser_launch/preflight", "rejected before launch"]) {
+    // launcher.ts validateForwardedLaunchArgs 白名单拒绝（如旧版叠号传
+    // --load-extension）。新版已不传 launch_args；撞到多半是旧版残留或版本不匹配。
+    format!(
+      "AliasMode 安全检查拒绝了启动参数，环境未打开。若开着 Muse 扩展开关，请先关掉它再重试，并把叠号更新到最新版（原文：{clean}）"
+    )
   } else if has(&["cloud profile open failed"]) {
     format!(
       "云端环境打开失败，请先在 AliasMode 主窗口手动打开该环境看具体提示，解决后回来点「重新嵌入」；若刚关掉该环境，稍等几秒再重试（原文：{clean}）"
@@ -655,38 +661,18 @@ fn parse_profile_endpoint(data: &serde_json::Value) -> ProfileEndpoint {
   }
 }
 
-/// 构造 browser/start 查询参数。launch_args 非空时按官方契约传
-/// URL 编码的 JSON 数组（reqwest query 负责编码）；空则不带该参数。
-/// 已运行环境 start 返回现有实例，launch_args 不生效（需重启环境）。
-fn start_query(user_id: &str, launch_args: &[String]) -> Vec<(String, String)> {
-  let mut query = vec![("user_id".to_string(), user_id.to_string())];
-  if !launch_args.is_empty() {
-    if let Ok(json) = serde_json::to_string(launch_args) {
-      query.push(("launch_args".to_string(), json));
-    }
-  }
-  query
-}
-
-/// 启动环境。launch_args 为额外浏览器命令行参数（如 Muse 扩展的
-/// --load-extension=<目录>），由调用方按设置构造，本模块保持无状态。
+/// 启动环境。不传 launch_args：AliasMode 对转发参数是白名单制
+/// （launcher.ts validateForwardedLaunchArgs），--load-extension 等一律拒绝；
+/// Muse 扩展走官方扩展注册表+profile 分配（见 ensure_muse_extension_assigned），
+/// AliasMode 启动时自己带 --load-extension。
 /// 返回数据只提取 debug port/引擎进内存缓存，CDP 地址丢弃不外传。
-pub async fn start_profile(
-  api_base: &str,
-  user_id: &str,
-  launch_args: &[String],
-) -> Result<(), String> {
+pub async fn start_profile(api_base: &str, user_id: &str) -> Result<(), String> {
   let id = user_id.trim();
   if id.is_empty() {
     return Err("尚未绑定 AliasMode 环境".to_string());
   }
-  let query = start_query(id, launch_args);
-  let query_refs: Vec<(&str, &str)> = query
-    .iter()
-    .map(|(k, v)| (k.as_str(), v.as_str()))
-    .collect();
   let data =
-    call_with_discovery(api_base, "/api/v1/browser/start", &query_refs).await?;
+    call_with_discovery(api_base, "/api/v1/browser/start", &[("user_id", id)]).await?;
   remember_endpoint(id, parse_profile_endpoint(&data));
   Ok(())
 }
@@ -718,6 +704,281 @@ pub async fn is_active(api_base: &str, user_id: &str) -> Result<bool, String> {
     remember_endpoint(id, parse_profile_endpoint(&data));
   }
   Ok(active)
+}
+
+
+// ---- Muse 扩展：AliasMode 官方扩展注册表 ----
+//
+// launch_args 是白名单制，--load-extension 被拒（实测 preflight rejected）。
+// 正规路径是 AliasMode 自己的扩展管理（dashboard /ui/api/*，与 Local API 同一
+// 回环服务）：web-store 接口把扩展装进本机注册表，profile.extensions 分配后
+// AliasMode 启动时自己带 --load-extension。云端 profile 的分配 id 随 profile
+// 同步，文件在本机注册表解析；登录态在各 profile 数据里，天然隔离。
+// dashboard 接口无鉴权、只认 application/json 且拒跨源 Origin——本机客户端
+// 不带 Origin 即可。旧版 AliasMode 无此接口时明确报错并指引手动安装。
+
+/// dashboard 接口一次请求（不带发现）。响应 {ok:true,...} / {ok:false,error}。
+#[cfg(desktop)]
+async fn dashboard_call_once(
+  api_base: &str,
+  method: &str,
+  path: &str,
+  body: Option<&serde_json::Value>,
+  timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+  let base = normalize_api_base(api_base)?;
+  let client = crate::platform::new_reqwest_client_builder()
+    .no_proxy()
+    .timeout(Duration::from_secs(timeout_secs))
+    .build()
+    .map_err(|_| "无法创建 AliasMode 连接".to_string())?;
+  let url = format!("{base}{path}");
+  let mut req = if method == "POST" {
+    client.post(&url)
+  } else {
+    client.get(&url)
+  };
+  if let Some(body) = body {
+    req = req
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(body.to_string());
+  }
+  let resp = req.send().await.map_err(|err| {
+    if err.is_connect() || err.is_timeout() {
+      NOT_CONNECTED_HINT.to_string()
+    } else {
+      format!("连接 AliasMode 失败：{err}")
+    }
+  })?;
+  let status = resp.status();
+  let text = resp.text().await.unwrap_or_default();
+  let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+    if status.as_u16() == 404 {
+      "当前 AliasMode 版本没有扩展管理接口，请更新 AliasMode，或在 AliasMode 主窗口的扩展页手动安装 Muse from Meta 并分配给该环境".to_string()
+    } else {
+      "AliasMode 返回了无法识别的内容，请确认接口地址指向 AliasMode".to_string()
+    }
+  })?;
+  if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+    return Ok(parsed);
+  }
+  let err = parsed
+    .get("error")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .trim()
+    .to_string();
+  if status.as_u16() == 404 || err.contains("not available yet") {
+    return Err(
+      "当前 AliasMode 版本不支持经接口管理扩展，请更新 AliasMode，或在 AliasMode 主窗口的扩展页手动安装 Muse from Meta 并分配给该环境"
+        .to_string(),
+    );
+  }
+  Err(if err.is_empty() {
+    format!("AliasMode 扩展接口返回错误（HTTP {}）", status.as_u16())
+  } else {
+    classify_envelope_error(&err)
+  })
+}
+
+#[cfg(not(desktop))]
+async fn dashboard_call_once(
+  _api_base: &str,
+  _method: &str,
+  _path: &str,
+  _body: Option<&serde_json::Value>,
+  _timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+  Err("AliasMode 环境后端仅支持桌面端".to_string())
+}
+
+/// 带端口自动发现的 dashboard 请求（候选顺序与 call_with_discovery 一致）。
+async fn dashboard_call(
+  api_base: &str,
+  method: &str,
+  path: &str,
+  body: Option<&serde_json::Value>,
+  timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+  let configured = normalize_api_base(api_base)?;
+  let mut candidates: Vec<String> = Vec::new();
+  if let Some(cached) = cached_resolved_base(&configured) {
+    candidates.push(cached);
+  }
+  candidates.push(configured.clone());
+  let mut last_err: Option<String> = None;
+  for candidate in &candidates {
+    match dashboard_call_once(candidate, method, path, body, timeout_secs).await {
+      Ok(data) => {
+        cache_resolved_base(&configured, candidate);
+        return Ok(data);
+      }
+      Err(err) => {
+        if !is_connection_failure(&err) {
+          return Err(err);
+        }
+        last_err = Some(err);
+      }
+    }
+  }
+  if let Some(discovered) = discover_api_base(&configured).await {
+    if !candidates.contains(&discovered) {
+      return dashboard_call_once(&discovered, method, path, body, timeout_secs).await;
+    }
+  }
+  clear_resolved_cache(&configured);
+  Err(last_err.unwrap_or_else(|| NOT_CONNECTED_HINT.to_string()))
+}
+
+/// Muse 扩展是否已装进 AliasMode 本机注册表。
+pub async fn muse_extension_installed(api_base: &str) -> Result<bool, String> {
+  let data = dashboard_call(api_base, "GET", "/ui/api/extensions", None, 10).await?;
+  Ok(
+    data
+      .get("extensions")
+      .and_then(|v| v.as_array())
+      .is_some_and(|list| {
+        list.iter().any(|e| {
+          e.get("id").and_then(|v| v.as_str())
+            == Some(crate::muse_extension::MUSE_EXTENSION_ID)
+        })
+      }),
+  )
+}
+
+/// 把 Muse 扩展装进 AliasMode 注册表（AliasMode 自己从 Chrome Web Store 下载）。
+/// 返回是否此前已装。下载在 AliasMode 侧进行，给足超时。
+pub async fn install_muse_extension(api_base: &str) -> Result<bool, String> {
+  let body = serde_json::json!({ "source": crate::muse_extension::MUSE_EXTENSION_ID });
+  let data = dashboard_call(
+    api_base,
+    "POST",
+    "/ui/api/extensions/web-store",
+    Some(&body),
+    180,
+  )
+  .await?;
+  Ok(
+    data
+      .get("alreadyInstalled")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false),
+  )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DashboardProfileView {
+  extensions: Vec<String>,
+  expected_version: Option<u64>,
+  is_firefox: bool,
+  live_edit: bool,
+}
+
+/// 解析 GET /ui/api/profiles/:id 的 profile 视图（本地/云端同形；
+/// 云端关闭态带 expectedVersion，本地打开态带 liveEdit）。纯函数，便于测试。
+fn parse_dashboard_profile(body: &serde_json::Value) -> Option<DashboardProfileView> {
+  let profile = body.get("profile")?;
+  Some(DashboardProfileView {
+    extensions: profile
+      .get("extensions")
+      .and_then(|v| v.as_array())
+      .map(|list| {
+        list
+          .iter()
+          .filter_map(|v| v.as_str().map(|s| s.to_string()))
+          .collect()
+      })
+      .unwrap_or_default(),
+    expected_version: profile.get("expectedVersion").and_then(|v| v.as_u64()),
+    is_firefox: profile
+      .get("engine")
+      .and_then(|v| v.as_str())
+      .is_some_and(|s| s.eq_ignore_ascii_case("firefox")),
+    live_edit: profile
+      .get("liveEdit")
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false),
+  })
+}
+
+/// 分配请求体：保留已有扩展并追加 Muse（不重复）。云端关闭态必须带
+/// expectedVersion（乐观锁）；本地/liveEdit 不带。纯函数，便于测试。
+fn extension_assign_body(view: &DashboardProfileView, extension_id: &str) -> serde_json::Value {
+  let mut extensions = view.extensions.clone();
+  if !extensions.iter().any(|id| id == extension_id) {
+    extensions.push(extension_id.to_string());
+  }
+  let mut body = serde_json::json!({ "set": { "extensions": extensions } });
+  if let Some(version) = view.expected_version {
+    body["expectedVersion"] = serde_json::json!(version);
+  }
+  body
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuseExtensionAssign {
+  /// 本次新分配（下次启动生效；启动前调用则本次生效）。
+  Assigned,
+  /// 此前已分配。
+  AlreadyAssigned,
+  /// Firefox 环境不支持，跳过。
+  FirefoxSkipped,
+  /// 环境已在运行且无法 live 分配：本次不带扩展，关闭后重新打开时分配。
+  RunningSkipped,
+}
+
+/// 确保 Muse 扩展已分配给该环境（未装先装进注册表）。
+/// 启动环境前调用：分配写入 profile，AliasMode 启动时自己加载扩展。
+pub async fn ensure_muse_extension_assigned(
+  api_base: &str,
+  user_id: &str,
+) -> Result<MuseExtensionAssign, String> {
+  let id = user_id.trim();
+  if id.is_empty() {
+    return Err("尚未绑定 AliasMode 环境".to_string());
+  }
+  if !muse_extension_installed(api_base).await? {
+    install_muse_extension(api_base).await?;
+  }
+  let encoded = url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>();
+  let data = match dashboard_call(
+    api_base,
+    "GET",
+    &format!("/ui/api/profiles/{encoded}"),
+    None,
+    15,
+  )
+  .await
+  {
+    Ok(data) => data,
+    // 云端环境已打开时编辑接口拒绝读取：不阻断启动，扩展下次重启环境时分配。
+    Err(err) if err.contains("currently open") || err.contains("已在运行") => {
+      return Ok(MuseExtensionAssign::RunningSkipped);
+    }
+    Err(err) => return Err(err),
+  };
+  let view = parse_dashboard_profile(&data)
+    .ok_or_else(|| "AliasMode 返回的环境信息无法识别，Muse 扩展未分配".to_string())?;
+  if view.is_firefox {
+    return Ok(MuseExtensionAssign::FirefoxSkipped);
+  }
+  if view
+    .extensions
+    .iter()
+    .any(|e| e == crate::muse_extension::MUSE_EXTENSION_ID)
+  {
+    return Ok(MuseExtensionAssign::AlreadyAssigned);
+  }
+  let body = extension_assign_body(&view, crate::muse_extension::MUSE_EXTENSION_ID);
+  dashboard_call(
+    api_base,
+    "POST",
+    &format!("/ui/api/profiles/{encoded}/update"),
+    Some(&body),
+    30,
+  )
+  .await?;
+  Ok(MuseExtensionAssign::Assigned)
 }
 
 // ---- 本机安装探测 / 自动拉起 / 一键下载安装 ----
@@ -1291,19 +1552,36 @@ mod tests {
   }
 
   #[test]
-  fn start_query_launch_args() {
-    // 无额外参数时不带 launch_args，保持原有请求形状。
-    assert_eq!(
-      start_query("u1", &[]),
-      vec![("user_id".to_string(), "u1".to_string())]
+  fn preflight_rejected_mapping() {
+    // 用户实测原文：扩展开关开时旧版传 --load-extension 被白名单拒绝。
+    let msg = classify_envelope_error(
+      "Cloud profile open failed at browser_launch/preflight (failed): unsafe launch_args rejected: --load-extension=C:\\data\\muse-extension. rejected before launch",
     );
-    // 有参数时是 JSON 数组字符串（URL 编码交给 reqwest query）。
-    let args = vec!["--load-extension=C:\\data\\muse-extension\\1.0".to_string()];
-    let query = start_query("u1", &args);
-    assert_eq!(query.len(), 2);
-    assert_eq!(query[1].0, "launch_args");
-    let parsed: Vec<String> = serde_json::from_str(&query[1].1).unwrap();
-    assert_eq!(parsed, args);
+    assert!(msg.contains("安全检查拒绝"), "{msg}");
+    assert!(msg.contains("关掉它再重试"), "{msg}");
+    assert!(!is_connection_failure(&msg));
+  }
+
+  #[test]
+  fn dashboard_profile_parse() {
+    let body = serde_json::json!({"ok": true, "profile": {
+      "id": "p1", "extensions": ["abc"], "expectedVersion": 7
+    }});
+    let view = parse_dashboard_profile(&body).unwrap();
+    assert_eq!(view.extensions, vec!["abc".to_string()]);
+    assert_eq!(view.expected_version, Some(7));
+    assert!(!view.is_firefox);
+    assert!(!view.live_edit);
+    let ff = serde_json::json!({"ok": true, "profile": {
+      "engine": "firefox", "extensions": [], "liveEdit": true
+    }});
+    let view = parse_dashboard_profile(&ff).unwrap();
+    assert!(view.is_firefox && view.live_edit && view.expected_version.is_none());
+    assert!(parse_dashboard_profile(&serde_json::json!({"ok": true})).is_none());
+    // 分配请求体：保留已有扩展、追加 Muse、不重复。
+    let body = extension_assign_body(&view, crate::muse_extension::MUSE_EXTENSION_ID);
+    assert_eq!(body["set"]["extensions"][0], crate::muse_extension::MUSE_EXTENSION_ID);
+    assert!(body.get("expectedVersion").is_none(), "liveEdit 不带 expectedVersion");
   }
 
   #[test]

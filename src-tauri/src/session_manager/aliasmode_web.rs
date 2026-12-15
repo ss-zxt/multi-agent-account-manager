@@ -37,35 +37,51 @@ impl SessionManager {
     crate::aliasmode::ensure_running(&api_base).await
   }
 
-  /// Muse 扩展启动参数：开关开且已装时带 --load-extension=<解包目录>，
-  /// 否则为空。所有经叠号启动环境的路径统一走这里，保证不漏。
-  /// 已运行环境 start 返回现有实例、参数不生效，须关闭后重新打开。
-  async fn aliasmode_launch_args(&self) -> Vec<String> {
-    let (enabled, app_data_dir) = {
-      let locked = self.inner.lock().await;
-      (
-        locked.store.settings.aliasmode_muse_extension,
-        locked.app_data_dir.clone(),
-      )
-    };
-    let dir = crate::muse_extension::installed_dir(&app_data_dir);
-    crate::muse_extension::build_launch_args(enabled, dir.as_deref())
+  /// Muse 扩展开关是否开启。
+  async fn aliasmode_muse_extension_enabled(&self) -> bool {
+    let locked = self.inner.lock().await;
+    locked.store.settings.aliasmode_muse_extension
   }
 
-  /// 启动环境：仅连接类失败（AliasMode 没开/端口不对）才自动拉起后重试一次；
-  /// 业务错误（云同步待处理、环境不存在等）直接返回，重试只会反复撞同一拦截。
+  /// 启动环境：扩展开关开时先确保 Muse 扩展已装进 AliasMode 注册表并
+  /// 分配给该环境（AliasMode 启动时自己加载；经 launch_args 传
+  /// --load-extension 会被其白名单 preflight 拒绝，绝不能再传）。
+  /// 分配失败直接报错并指引关开关重试，不静默裸启动让用户以为扩展坏了。
+  /// 仅连接类失败（AliasMode 没开/端口不对）才自动拉起后重试一次；
+  /// 业务错误（云同步待处理、环境不存在等）直接返回。
   async fn aliasmode_start_with_launch_retry(
     &self,
     api_base: &str,
     profile_id: &str,
   ) -> Result<(), String> {
-    let launch_args = self.aliasmode_launch_args().await;
-    match crate::aliasmode::start_profile(api_base, profile_id, &launch_args).await {
+    if self.aliasmode_muse_extension_enabled().await {
+      match crate::aliasmode::ensure_muse_extension_assigned(api_base, profile_id).await {
+        Ok(_) => {}
+        Err(err) if crate::aliasmode::is_connection_failure(&err) => {
+          let ensured = crate::aliasmode::ensure_running(api_base).await;
+          if ensured.connected {
+            crate::aliasmode::ensure_muse_extension_assigned(api_base, profile_id)
+              .await
+              .map_err(|err| {
+                format!("Muse 扩展分配失败，环境未打开：{err}。可先关掉设置里的 Muse 扩展开关再打开环境")
+              })?;
+          } else {
+            return Err(err);
+          }
+        }
+        Err(err) => {
+          return Err(format!(
+            "Muse 扩展分配失败，环境未打开：{err}。可先关掉设置里的 Muse 扩展开关再打开环境"
+          ));
+        }
+      }
+    }
+    match crate::aliasmode::start_profile(api_base, profile_id).await {
       Ok(()) => Ok(()),
       Err(err) if crate::aliasmode::is_connection_failure(&err) => {
         let ensured = crate::aliasmode::ensure_running(api_base).await;
         if ensured.connected {
-          crate::aliasmode::start_profile(api_base, profile_id, &launch_args).await
+          crate::aliasmode::start_profile(api_base, profile_id).await
         } else {
           Err(err)
         }
@@ -74,31 +90,45 @@ impl SessionManager {
     }
   }
 
-  /// Muse 扩展状态（已装版本/开关），设置页状态行用。
+  /// Muse 扩展状态（是否已装进 AliasMode 注册表/开关），设置页状态行用。
+  /// AliasMode 未连接时 installed=false，前端结合连接状态显示。
   pub async fn aliasmode_muse_extension_status(
     &self,
   ) -> crate::muse_extension::MuseExtensionStatus {
-    let (enabled, app_data_dir) = {
-      let locked = self.inner.lock().await;
-      (
-        locked.store.settings.aliasmode_muse_extension,
-        locked.app_data_dir.clone(),
-      )
-    };
-    crate::muse_extension::status(&app_data_dir, enabled)
+    let enabled = self.aliasmode_muse_extension_enabled().await;
+    let api_base = self.aliasmode_api_base().await;
+    let installed = crate::aliasmode::muse_extension_installed(&api_base)
+      .await
+      .unwrap_or(false);
+    crate::muse_extension::MuseExtensionStatus {
+      installed,
+      version: None,
+      enabled,
+      dir: None,
+      key_pinned: true,
+    }
   }
 
-  /// 一键安装 Muse 扩展：下载官方 crx 解包到 app data，并开启设置。
-  /// 已运行的环境不会立刻带上扩展，须关闭后重新打开（前端提示+状态卡重启按钮）。
+  /// 一键安装 Muse 扩展：经 AliasMode 官方扩展接口装进其注册表并开启设置。
+  /// 分配到各环境在启动环境前自动完成；已运行的环境需关闭后重新打开才带扩展。
   pub async fn aliasmode_install_muse_extension(
     self: &Arc<Self>,
     app: &AppHandle,
   ) -> Result<crate::muse_extension::MuseExtensionInstallResult, String> {
-    let app_data_dir = {
-      let locked = self.inner.lock().await;
-      locked.app_data_dir.clone()
+    let api_base = self.aliasmode_api_base().await;
+    // AliasMode 没开先自动拉起；没装则明确报错指引先装 AliasMode。
+    let ensured = crate::aliasmode::ensure_running(&api_base).await;
+    if !ensured.connected {
+      return Err(ensured.message);
+    }
+    let already_installed = crate::aliasmode::install_muse_extension(&api_base).await?;
+    let result = crate::muse_extension::MuseExtensionInstallResult {
+      version: String::new(),
+      dir: String::new(),
+      already_installed,
+      key_pinned: true,
+      enabled: true,
     };
-    let result = crate::muse_extension::download_and_install(&app_data_dir).await?;
     let snap = {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.clone();
@@ -108,10 +138,10 @@ impl SessionManager {
         return Err(err);
       }
       self.mark_store_dirty();
-      locked.notice = Some(format!(
-        "已安装 Muse 扩展 v{} 并启用；已打开的环境需关闭后重新打开才生效",
-        result.version
-      ));
+      locked.notice = Some(
+        "已把 Muse 扩展装进 AliasMode 并启用；打开环境时自动分配，已打开的环境需关闭后重新打开才生效"
+          .to_string(),
+      );
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
@@ -361,9 +391,8 @@ impl SessionManager {
             start_refreshed = true;
             // start 返回业务错误（云同步待处理等）：环境根本没打开，
             // 继续轮询找窗口无意义，立即停并把原因写进内嵌状态显示。
-            let launch_args = self.aliasmode_launch_args().await;
             if let Err(err) =
-              crate::aliasmode::start_profile(&api_base, profile_id, &launch_args).await
+              crate::aliasmode::start_profile(&api_base, profile_id).await
             {
               if !crate::aliasmode::is_connection_failure(&err) {
                 crate::aliasmode_embed::set_error(profile_id, err.clone());

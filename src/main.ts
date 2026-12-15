@@ -7257,14 +7257,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </label>` : ""}
         <div class="setting-field-head">
           <span class="modal-desc">${tHtml("Muse from Meta 扩展（装进 AliasMode 环境）")}</span>
-          <span class="shortcut-status-pill ${modal.aliasmodeMuseExtStatus?.installed ? "ok" : ""}">${escapeHtml(modal.aliasmodeMuseExtInstalling ? t("安装中...") : modal.aliasmodeMuseExtStatus?.installed ? (modal.aliasmodeMuseExtension ? t("已装 v{0} · 已启用", modal.aliasmodeMuseExtStatus.version ?? "") : t("已装 v{0} · 未启用", modal.aliasmodeMuseExtStatus.version ?? "")) : modal.aliasmodeMuseExtStatus ? t("未安装") : t("未检测"))}</span>
+          <span class="shortcut-status-pill ${modal.aliasmodeMuseExtStatus?.installed ? "ok" : ""}">${escapeHtml(modal.aliasmodeMuseExtInstalling ? t("安装中...") : modal.aliasmodeMuseExtStatus?.installed ? (modal.aliasmodeMuseExtension ? t("已装入 AliasMode · 已启用") : t("已装入 AliasMode · 未启用")) : modal.aliasmodeMuseExtStatus ? t("未安装") : t("未检测"))}</span>
         </div>
         <label class="setting-row" for="modal-aliasmode-muse-ext-checkbox">
           <span class="setting-label">${tHtml("经叠号打开的环境自动带 Muse 扩展（每个环境各自登录 Muse 账号，互不影响）")}</span>
           <input id="modal-aliasmode-muse-ext-checkbox" class="setting-checkbox" type="checkbox" ${modal.aliasmodeMuseExtension ? "checked" : ""} ${saving || modal.aliasmodeMuseExtInstalling ? "disabled" : ""} />
         </label>
-        <div class="mcp-btn-row"><button id="modal-aliasmode-muse-ext-install-btn" class="btn mini-test-btn" type="button" ${saving || modal.aliasmodeMuseExtInstalling ? "disabled" : ""}>${modal.aliasmodeMuseExtInstalling ? t("下载安装中...") : modal.aliasmodeMuseExtStatus?.installed ? t("重新下载更新并启用") : t("一键安装并启用")}</button></div>
-        <div class="modal-hint">${tHtml("扩展文件共用一份，登录态存在各环境自己的浏览器数据里，所以每个环境可以登录不同的 Muse 账号。打开环境后在工具栏点 Muse 图标或按 Alt+Shift+C 打开侧边栏登录。仅经叠号打开的环境带扩展，在 AliasMode 里手动打开的不带；Firefox 环境不支持。已打开的环境需关闭后重新打开才生效（状态卡有「重启环境」按钮）。更新扩展再点一次上面的按钮即可。")}</div>
+        <div class="mcp-btn-row"><button id="modal-aliasmode-muse-ext-install-btn" class="btn mini-test-btn" type="button" ${saving || modal.aliasmodeMuseExtInstalling ? "disabled" : ""}>${modal.aliasmodeMuseExtInstalling ? t("装入 AliasMode 中...") : modal.aliasmodeMuseExtStatus?.installed ? t("重新检查并启用") : t("一键安装并启用")}</button></div>
+        <div class="modal-hint">${tHtml("扩展经 AliasMode 官方扩展管理装入并分配给环境，登录态存在各环境自己的浏览器数据里，所以每个环境可以登录不同的 Muse 账号。打开环境后在工具栏点 Muse 图标或按 Alt+Shift+C 打开侧边栏登录。分配过的环境在 AliasMode 里手动打开也带扩展；Firefox 环境不支持。已打开的环境需关闭后重新打开才生效（状态卡有「重启环境」按钮）。")}</div>
         ${modal.aliasmodeMuseExtMessage ? `<div class="modal-hint">${escapeHtml(modal.aliasmodeMuseExtMessage)}</div>` : ""}
         ${modal.aliasmodeStatus?.connected && modal.aliasmodeStatus.resolvedApiBase
           ? `<div class="modal-hint">${tHtml("实际接口 {0}", escapeHtml(modal.aliasmodeStatus.resolvedApiBase))}${modal.aliasmodeStatus.apiBaseAutoDiscovered ? tHtml("（自动发现：配置的端口连不上，AliasMode 实际落在该端口）") : ""}</div>
@@ -20452,10 +20452,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         currentModal.aliasmodeMuseExtension = true;
         currentModal.aliasmodeMuseExtMessage = t(
           result.alreadyInstalled
-            ? "已是最新版 Muse 扩展 v{0}，已启用。已打开的环境需关闭后重新打开才生效。"
-            : "已安装 Muse 扩展 v{0} 并启用。已打开的环境需关闭后重新打开才生效，状态卡有「重启环境」按钮。",
-          result.version,
-        ) + (result.keyPinned ? "" : t("（扩展 ID 未能固定，不影响使用。）"));
+            ? "Muse 扩展已在 AliasMode 里，已启用。打开环境时自动分配；已打开的环境需关闭后重新打开才生效。"
+            : "已把 Muse 扩展装进 AliasMode 并启用。打开环境时自动分配；已打开的环境需关闭后重新打开才生效，状态卡有「重启环境」按钮。",
+        );
         const st = await invoke<MuseExtensionStatus>("aliasmode_muse_extension_status").catch(() => null);
         if (st && modal === currentModal) currentModal.aliasmodeMuseExtStatus = st;
       }
