@@ -171,6 +171,8 @@
     "allow-aliasmode-open-account",
     "allow-aliasmode-close-account",
     "allow-aliasmode-update-settings",
+    "allow-aliasmode-install-muse-extension",
+    "allow-aliasmode-muse-extension-status",
     "allow-aliasmode-embed-state",
     "allow-aliasmode-embed-account",
     "allow-aliasmode-popout-account",

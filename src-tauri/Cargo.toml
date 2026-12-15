@@ -50,6 +50,8 @@ native-tls = "0.2"
 tokio-native-tls = "0.3"
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
 arboard = { version = "3.6.1", default-features = false, features = ["image-data"] }
+# Muse 扩展 crx 解包（仅桌面端，移动端不引入）
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy", "json", "query", "gzip", "deflate"] }

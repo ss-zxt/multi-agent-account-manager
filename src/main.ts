@@ -40,6 +40,8 @@ import type {
   AliasmodeEmbedState,
   AliasmodeProfile,
   AliasmodeStatus,
+  MuseExtensionInstallResult,
+  MuseExtensionStatus,
   AiReplyNotificationPayload,
   AppearanceConfig,
   AppearanceDensity,
@@ -496,6 +498,10 @@ type ModalMode =
       webConsoleMessage?: string;
       aliasmodeDownloading?: boolean;
       aliasmodeInstallMessage?: string;
+      aliasmodeMuseExtension: boolean;
+      aliasmodeMuseExtStatus?: MuseExtensionStatus | null;
+      aliasmodeMuseExtInstalling?: boolean;
+      aliasmodeMuseExtMessage?: string;
       error?: string;
       saving?: boolean;
     }
@@ -1339,6 +1345,7 @@ let cueStageBusy = false;
 // AliasMode 状态卡：当前账号环境运行状态（key = providerId:uuid:profileId）
 let aliasmodeStageKey = "";
 let aliasmodeStageActive: boolean | null = null;
+let aliasmodeStageFirefox = false;
 let aliasmodeStageBusy = false;
 let aliasmodeStageError = "";
 let aliasmodeEmbedState: AliasmodeEmbedState | null = null;
@@ -7232,6 +7239,17 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("内嵌显示环境窗口（Windows 实验：环境浏览器直接显示在叠号右侧，失败自动回退独立窗口）")}</span>
           <input id="modal-aliasmode-embed-window-checkbox" class="setting-checkbox" type="checkbox" ${modal.aliasmodeEmbedWindow ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>` : ""}
+        <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("Muse from Meta 扩展（装进 AliasMode 环境）")}</span>
+          <span class="shortcut-status-pill ${modal.aliasmodeMuseExtStatus?.installed ? "ok" : ""}">${escapeHtml(modal.aliasmodeMuseExtInstalling ? t("安装中...") : modal.aliasmodeMuseExtStatus?.installed ? (modal.aliasmodeMuseExtension ? t("已装 v{0} · 已启用", modal.aliasmodeMuseExtStatus.version ?? "") : t("已装 v{0} · 未启用", modal.aliasmodeMuseExtStatus.version ?? "")) : modal.aliasmodeMuseExtStatus ? t("未安装") : t("未检测"))}</span>
+        </div>
+        <label class="setting-row" for="modal-aliasmode-muse-ext-checkbox">
+          <span class="setting-label">${tHtml("经叠号打开的环境自动带 Muse 扩展（每个环境各自登录 Muse 账号，互不影响）")}</span>
+          <input id="modal-aliasmode-muse-ext-checkbox" class="setting-checkbox" type="checkbox" ${modal.aliasmodeMuseExtension ? "checked" : ""} ${saving || modal.aliasmodeMuseExtInstalling ? "disabled" : ""} />
+        </label>
+        <div class="mcp-btn-row"><button id="modal-aliasmode-muse-ext-install-btn" class="btn mini-test-btn" type="button" ${saving || modal.aliasmodeMuseExtInstalling ? "disabled" : ""}>${modal.aliasmodeMuseExtInstalling ? t("下载安装中...") : modal.aliasmodeMuseExtStatus?.installed ? t("重新下载更新并启用") : t("一键安装并启用")}</button></div>
+        <div class="modal-hint">${tHtml("扩展文件共用一份，登录态存在各环境自己的浏览器数据里，所以每个环境可以登录不同的 Muse 账号。打开环境后在工具栏点 Muse 图标或按 Alt+Shift+C 打开侧边栏登录。仅经叠号打开的环境带扩展，在 AliasMode 里手动打开的不带；Firefox 环境不支持。已打开的环境需关闭后重新打开才生效（状态卡有「重启环境」按钮）。更新扩展再点一次上面的按钮即可。")}</div>
+        ${modal.aliasmodeMuseExtMessage ? `<div class="modal-hint">${escapeHtml(modal.aliasmodeMuseExtMessage)}</div>` : ""}
         ${modal.aliasmodeStatus?.connected && modal.aliasmodeStatus.resolvedApiBase
           ? `<div class="modal-hint">${tHtml("实际接口 {0}", escapeHtml(modal.aliasmodeStatus.resolvedApiBase))}${modal.aliasmodeStatus.apiBaseAutoDiscovered ? tHtml("（自动发现：配置的端口连不上，AliasMode 实际落在该端口）") : ""}</div>
              ${modal.aliasmodeStatus.apiBaseAutoDiscovered && modal.aliasmodeStatus.resolvedApiBase !== modal.aliasmodeApiBase.trim().replace(/\/$/, "") ? `<div class="mcp-btn-row"><button id="modal-aliasmode-save-discovered-btn" class="btn mini-test-btn" type="button" ${saving || modal.aliasmodeChecking ? "disabled" : ""}>${tHtml("保存为接口地址")}</button></div>` : ""}`
@@ -10680,6 +10698,7 @@ async function refreshAliasmodeStageState(acc: AccountRecord): Promise<void> {
     const found = profiles.find((p) => p.userId === acc.aliasmodeProfileId);
     aliasmodeStageKey = key;
     aliasmodeStageActive = found ? found.active : false;
+    aliasmodeStageFirefox = Boolean(found?.isFirefox);
     aliasmodeStageError = found
       ? ""
       : t("绑定的 AliasMode 环境不存在（可能已被删除），请在账号设置里重新绑定环境");
@@ -10776,6 +10795,21 @@ function renderAliasmodeEmbedActions(acc: AccountRecord): string {
   `;
 }
 
+/// Muse 扩展在状态卡/内嵌占位区的提示：已启用才显示。
+/// 环境已运行则提示需重启才带扩展，并给一键重启（关闭+重新打开）；
+/// Firefox 环境明确不支持。按钮在卡片内，不会被窗口控制按钮遮挡。
+function renderAliasmodeMuseExtHint(state: ManagerSnapshot, acc: AccountRecord, active: boolean | null): string {
+  if (!state.settings.aliasmodeMuseExtension) return "";
+  if (aliasmodeStageFirefox) {
+    return `<div class="modal-hint">${tHtml("Muse 扩展已启用，但这是 Firefox 环境，不支持该扩展；换 Chromium 环境打开即可带扩展。")}</div>`;
+  }
+  if (active) {
+    return `<div class="modal-hint">${tHtml("Muse 扩展已启用。若环境是在启用前打开的，工具栏没有 Muse 图标时，点「重启环境」关闭后重新打开即可带上扩展（Alt+Shift+C 打开侧边栏，每个环境各自登录 Muse 账号）。")}</div>
+        <div class="cue-stage-actions"><button id="aliasmode-restart-btn" class="btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("重启环境（带 Muse 扩展）")}</button></div>`;
+  }
+  return `<div class="modal-hint">${tHtml("Muse 扩展已启用：打开环境后工具栏会出现 Muse 图标，Alt+Shift+C 打开侧边栏，每个环境各自登录 Muse 账号。")}</div>`;
+}
+
 function renderAliasmodeStageCard(state: ManagerSnapshot, acc: AccountRecord): string {
   const { known, active, envName, statusText } = aliasmodeStageStatus(acc);
   if (aliasmodeEmbedEnabled(state)) {
@@ -10802,6 +10836,7 @@ function renderAliasmodeStageCard(state: ManagerSnapshot, acc: AccountRecord): s
               : embed?.poppedOut
                 ? tHtml("环境在独立窗口中运行，点标题行「重新嵌入」收回叠号。")
                 : tHtml("环境窗口内嵌后会显示在这里；没出现时点标题行「重新嵌入」，或在独立窗口里继续使用。")}</div>
+        ${renderAliasmodeMuseExtHint(state, acc, active)}
       </div>
     </main>
   `;
@@ -10823,6 +10858,7 @@ function renderAliasmodeStageCard(state: ManagerSnapshot, acc: AccountRecord): s
           <button id="aliasmode-close-btn" class="btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("关闭环境")}</button>
           <button class="btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}">${tHtml("换运行方式")}</button>
         </div>
+        ${renderAliasmodeMuseExtHint(state, acc, active)}
         <div class="modal-hint">${aliasmodeGlobalEnabled(state) ? tHtml("环境没打开时点「打开环境」；想换绑其他环境或切回网页/轻量模式，点「换运行方式」。") : tHtml("AliasMode 总开关已关闭，切账号时不会自动启动环境；仍可手动打开，或在设置里重新开启。")}</div>
       </div>
     </main>
@@ -16638,6 +16674,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       webConsoleMessage: undefined,
       aliasmodeDownloading: false,
       aliasmodeInstallMessage: undefined,
+      aliasmodeMuseExtension: Boolean(state.settings.aliasmodeMuseExtension),
+      aliasmodeMuseExtStatus: null,
+      aliasmodeMuseExtInstalling: false,
+      aliasmodeMuseExtMessage: undefined,
     };
     await setModal(openingModal);
     if (!isMobilePlatform(state.platform)) {
@@ -16664,6 +16704,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             modal.webConsoleStatus = st;
             modal.webConsoleEnabled = st.enabled;
             modal.webConsolePort = st.port;
+            render();
+          }
+        })
+        .catch(() => {});
+      invoke<MuseExtensionStatus>("aliasmode_muse_extension_status")
+        .then((st) => {
+          if (modal === openingModal && modal.kind === "settings") {
+            modal.aliasmodeMuseExtStatus = st;
+            modal.aliasmodeMuseExtension = st.enabled;
             render();
           }
         })
@@ -20203,6 +20252,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.aliasmodeEmbedWindow = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelector<HTMLInputElement>("#modal-aliasmode-muse-ext-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.aliasmodeMuseExtension = (ev.currentTarget as HTMLInputElement).checked;
+      render();
+    }
+  });
   document.querySelector<HTMLInputElement>("#modal-aliasmode-api-base-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "settings") {
       modal.aliasmodeApiBase = (ev.currentTarget as HTMLInputElement).value;
@@ -20317,6 +20372,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         apiBase: resolved,
         closeOnSwitch: currentModal.aliasmodeCloseOnSwitch,
         embedWindow: currentModal.aliasmodeEmbedWindow,
+        museExtension: currentModal.aliasmodeMuseExtension,
       });
       if (modal === currentModal) {
         currentModal.aliasmodeApiBase = resolved;
@@ -20363,6 +20419,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal === currentModal) currentModal.aliasmodeInstallMessage = String(err);
     } finally {
       currentModal.aliasmodeDownloading = false;
+      if (modal === currentModal) render();
+    }
+  });
+  document.querySelector("#modal-aliasmode-muse-ext-install-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.saving || modal.aliasmodeMuseExtInstalling) return;
+    const currentModal = modal;
+    currentModal.aliasmodeMuseExtInstalling = true;
+    currentModal.aliasmodeMuseExtMessage = undefined;
+    render();
+    try {
+      const result = await invoke<MuseExtensionInstallResult>("aliasmode_install_muse_extension");
+      if (modal === currentModal) {
+        currentModal.aliasmodeMuseExtension = true;
+        currentModal.aliasmodeMuseExtMessage = t(
+          result.alreadyInstalled
+            ? "已是最新版 Muse 扩展 v{0}，已启用。已打开的环境需关闭后重新打开才生效。"
+            : "已安装 Muse 扩展 v{0} 并启用。已打开的环境需关闭后重新打开才生效，状态卡有「重启环境」按钮。",
+          result.version,
+        ) + (result.keyPinned ? "" : t("（扩展 ID 未能固定，不影响使用。）"));
+        const st = await invoke<MuseExtensionStatus>("aliasmode_muse_extension_status").catch(() => null);
+        if (st && modal === currentModal) currentModal.aliasmodeMuseExtStatus = st;
+      }
+    } catch (err) {
+      if (modal === currentModal) currentModal.aliasmodeMuseExtMessage = String(err);
+    } finally {
+      currentModal.aliasmodeMuseExtInstalling = false;
       if (modal === currentModal) render();
     }
   });
@@ -21885,6 +21967,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     render();
   });
 
+  // 重启环境（带 Muse 扩展）：已运行环境 start 不带新参数，必须先关再开。
+  document.querySelector("#aliasmode-restart-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget as HTMLElement;
+    const providerId = btn.dataset.providerId;
+    const uuid = btn.dataset.uuid;
+    if (!providerId || !uuid || aliasmodeStageBusy) return;
+    aliasmodeStageBusy = true;
+    aliasmodeStageError = "";
+    render();
+    const closed = await callCommand("aliasmode_close_account", { providerId, uuid });
+    const ok = closed
+      ? await callCommand("aliasmode_open_account", { providerId, uuid })
+      : false;
+    aliasmodeStageBusy = false;
+    const acc = snapshot?.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+    if (acc) {
+      aliasmodeStageKey = `${acc.providerId}:${acc.uuid}:${acc.aliasmodeProfileId ?? ""}`;
+      aliasmodeStageActive = ok ? true : closed ? false : aliasmodeStageActive;
+      if (ok && aliasmodeEmbedEnabled(snapshot)) {
+        aliasmodeEmbedState = null;
+        scheduleAliasmodeEmbedPoll(acc);
+      }
+    }
+    render();
+  });
+
   document.querySelector("#aliasmode-embed-btn")?.addEventListener("click", async (ev) => {
     const btn = ev.currentTarget as HTMLElement;
     const providerId = btn.dataset.providerId;
@@ -22219,6 +22327,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           apiBase: snapshot?.settings.aliasmodeApiBase || "http://127.0.0.1:50400",
           closeOnSwitch: Boolean(snapshot?.settings.aliasmodeCloseOnSwitch),
           embedWindow: snapshot?.settings.aliasmodeEmbedWindow !== false,
+          museExtension: Boolean(snapshot?.settings.aliasmodeMuseExtension),
         };
         const curBridge = snapshot?.settings.browserBridge;
         const bridgeChanged =
@@ -22262,13 +22371,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           (prevAliasmode.enabled !== currentModal.aliasmodeEnabled ||
             prevAliasmode.apiBase !== currentModal.aliasmodeApiBase.trim() ||
             prevAliasmode.closeOnSwitch !== currentModal.aliasmodeCloseOnSwitch ||
-            prevAliasmode.embedWindow !== currentModal.aliasmodeEmbedWindow)
+            prevAliasmode.embedWindow !== currentModal.aliasmodeEmbedWindow ||
+            prevAliasmode.museExtension !== currentModal.aliasmodeMuseExtension)
         ) {
           saved = await callCommand("aliasmode_update_settings", {
             enabled: currentModal.aliasmodeEnabled,
             apiBase: currentModal.aliasmodeApiBase.trim(),
             closeOnSwitch: currentModal.aliasmodeCloseOnSwitch,
             embedWindow: currentModal.aliasmodeEmbedWindow,
+            museExtension: currentModal.aliasmodeMuseExtension,
           });
         }
         if (

@@ -1,4 +1,5 @@
 mod aliasmode;
+mod muse_extension;
 mod aliasmode_embed;
 #[cfg(desktop)]
 mod browser_bridge;
@@ -619,13 +620,44 @@ async fn aliasmode_update_settings(
   api_base: String,
   close_on_switch: bool,
   embed_window: bool,
+  muse_extension: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改 AliasMode 设置".to_string());
   }
   mgr
-    .aliasmode_update_settings(&app, enabled, &api_base, close_on_switch, embed_window)
+    .aliasmode_update_settings(
+      &app,
+      enabled,
+      &api_base,
+      close_on_switch,
+      embed_window,
+      muse_extension,
+    )
     .await
+}
+
+#[tauri::command]
+async fn aliasmode_install_muse_extension(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<muse_extension::MuseExtensionInstallResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以安装 Muse 扩展".to_string());
+  }
+  mgr.aliasmode_install_muse_extension(&app).await
+}
+
+#[tauri::command]
+async fn aliasmode_muse_extension_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<muse_extension::MuseExtensionStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查询 Muse 扩展状态".to_string());
+  }
+  Ok(mgr.aliasmode_muse_extension_status().await)
 }
 
 #[tauri::command]
@@ -3612,10 +3644,25 @@ pub(crate) async fn web_invoke_dispatch(
       let api_base = web_arg_str(args, "apiBase")?;
       let close_on_switch = web_arg_bool(args, "closeOnSwitch")?;
       let embed_window = web_arg_bool(args, "embedWindow")?;
+      let muse_extension = web_arg_opt_bool(args, "museExtension");
       let __result = async {
       mgr
-          .aliasmode_update_settings(&app, enabled, &api_base, close_on_switch, embed_window)
+          .aliasmode_update_settings(&app, enabled, &api_base, close_on_switch, embed_window, muse_extension)
           .await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_install_muse_extension" => {
+
+      let __result = async {
+      mgr.aliasmode_install_muse_extension(&app).await
+      }.await;
+      web_result_to_value(__result)
+    }
+    "aliasmode_muse_extension_status" => {
+
+      let __result = async {
+      Ok(mgr.aliasmode_muse_extension_status().await)
       }.await;
       web_result_to_value(__result)
     }
@@ -5167,6 +5214,8 @@ pub fn run() {
       aliasmode_open_account,
       aliasmode_close_account,
       aliasmode_update_settings,
+      aliasmode_install_muse_extension,
+      aliasmode_muse_extension_status,
       aliasmode_embed_state,
       aliasmode_embed_account,
       aliasmode_popout_account,

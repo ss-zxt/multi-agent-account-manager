@@ -316,6 +316,7 @@ export interface AppSettings {
   aliasmodeApiBase?: string;
   aliasmodeCloseOnSwitch?: boolean;
   aliasmodeEmbedWindow?: boolean;
+  aliasmodeMuseExtension?: boolean;
   webConsole?: WebConsoleConfig;
 }
 
@@ -349,6 +350,23 @@ export interface AliasmodeProfile {
   groupId: string;
   serialNumber: string;
   active: boolean;
+  isFirefox?: boolean;
+}
+
+export interface MuseExtensionStatus {
+  installed: boolean;
+  version: string | null;
+  enabled: boolean;
+  dir: string | null;
+  keyPinned: boolean;
+}
+
+export interface MuseExtensionInstallResult {
+  version: string;
+  dir: string;
+  alreadyInstalled: boolean;
+  keyPinned: boolean;
+  enabled: boolean;
 }
 
 export type AppearanceDensity = "comfortable" | "compact";

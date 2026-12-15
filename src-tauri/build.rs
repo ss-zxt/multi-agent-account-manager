@@ -163,6 +163,8 @@ const APP_COMMANDS: &[&str] = &[
   "aliasmode_open_account",
   "aliasmode_close_account",
   "aliasmode_update_settings",
+  "aliasmode_install_muse_extension",
+  "aliasmode_muse_extension_status",
   "aliasmode_embed_state",
   "aliasmode_embed_account",
   "aliasmode_popout_account",

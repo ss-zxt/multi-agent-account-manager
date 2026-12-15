@@ -643,6 +643,10 @@ pub struct AppSettings {
   /// 环境窗口内嵌显示（仅 Windows，默认开，失败自动回退独立窗口）。
   #[serde(default = "default_true")]
   pub aliasmode_embed_window: bool,
+  /// Muse from Meta 扩展：开启后经叠号启动的 AliasMode 环境自动带扩展
+  /// （--load-extension）。默认关；扩展文件装在 app data，各环境登录态隔离。
+  #[serde(default)]
+  pub aliasmode_muse_extension: bool,
   #[serde(default)]
   pub web_console: WebConsoleConfig,
 }
@@ -680,6 +684,7 @@ impl Default for AppSettings {
       aliasmode_api_base: default_aliasmode_api_base(),
       aliasmode_close_on_switch: false,
       aliasmode_embed_window: true,
+      aliasmode_muse_extension: false,
       web_console: WebConsoleConfig::default(),
     }
   }
@@ -2323,6 +2328,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .and_then(|v| v.as_bool())
     {
       settings.aliasmode_embed_window = embed_window;
+    }
+    if let Some(muse_extension) = settings_obj
+      .get("aliasmodeMuseExtension")
+      .or_else(|| settings_obj.get("aliasmode_muse_extension"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.aliasmode_muse_extension = muse_extension;
     }
     if let Some(wc_val) = settings_obj
       .get("webConsole")

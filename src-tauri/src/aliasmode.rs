@@ -43,6 +43,9 @@ pub struct AliasmodeProfile {
   pub group_id: String,
   pub serial_number: String,
   pub active: bool,
+  /// 是否 Firefox 环境（运行中且端点缓存判为 Firefox 时为 true）。
+  /// Firefox 不支持 Muse 扩展，状态卡据此提示。
+  pub is_firefox: bool,
 }
 
 const NOT_CONNECTED_HINT: &str =
@@ -448,6 +451,7 @@ fn parse_profiles(data: &serde_json::Value) -> Vec<AliasmodeProfile> {
           .unwrap_or("")
           .to_string(),
         active: false,
+        is_firefox: false,
       });
     }
   }
@@ -559,6 +563,8 @@ pub async fn list_profiles(api_base: &str) -> Result<Vec<AliasmodeProfile>, Stri
   let mut profiles = parse_profiles(&data);
   for profile in &mut profiles {
     profile.active = is_active(api_base, &profile.user_id).await.unwrap_or(false);
+    profile.is_firefox = profile.active
+      && cached_endpoint(&profile.user_id).is_some_and(|e| e.is_firefox);
   }
   Ok(profiles)
 }
@@ -635,14 +641,38 @@ fn parse_profile_endpoint(data: &serde_json::Value) -> ProfileEndpoint {
   }
 }
 
-/// 启动环境。返回数据只提取 debug port/引擎进内存缓存，CDP 地址丢弃不外传。
-pub async fn start_profile(api_base: &str, user_id: &str) -> Result<(), String> {
+/// 构造 browser/start 查询参数。launch_args 非空时按官方契约传
+/// URL 编码的 JSON 数组（reqwest query 负责编码）；空则不带该参数。
+/// 已运行环境 start 返回现有实例，launch_args 不生效（需重启环境）。
+fn start_query(user_id: &str, launch_args: &[String]) -> Vec<(String, String)> {
+  let mut query = vec![("user_id".to_string(), user_id.to_string())];
+  if !launch_args.is_empty() {
+    if let Ok(json) = serde_json::to_string(launch_args) {
+      query.push(("launch_args".to_string(), json));
+    }
+  }
+  query
+}
+
+/// 启动环境。launch_args 为额外浏览器命令行参数（如 Muse 扩展的
+/// --load-extension=<目录>），由调用方按设置构造，本模块保持无状态。
+/// 返回数据只提取 debug port/引擎进内存缓存，CDP 地址丢弃不外传。
+pub async fn start_profile(
+  api_base: &str,
+  user_id: &str,
+  launch_args: &[String],
+) -> Result<(), String> {
   let id = user_id.trim();
   if id.is_empty() {
     return Err("尚未绑定 AliasMode 环境".to_string());
   }
+  let query = start_query(id, launch_args);
+  let query_refs: Vec<(&str, &str)> = query
+    .iter()
+    .map(|(k, v)| (k.as_str(), v.as_str()))
+    .collect();
   let data =
-    call_with_discovery(api_base, "/api/v1/browser/start", &[("user_id", id)]).await?;
+    call_with_discovery(api_base, "/api/v1/browser/start", &query_refs).await?;
   remember_endpoint(id, parse_profile_endpoint(&data));
   Ok(())
 }
@@ -1226,6 +1256,22 @@ mod tests {
       "AliasMode 返回错误：something unexpected"
     );
     assert_eq!(classify_envelope_error("  "), "AliasMode 返回了未知错误");
+  }
+
+  #[test]
+  fn start_query_launch_args() {
+    // 无额外参数时不带 launch_args，保持原有请求形状。
+    assert_eq!(
+      start_query("u1", &[]),
+      vec![("user_id".to_string(), "u1".to_string())]
+    );
+    // 有参数时是 JSON 数组字符串（URL 编码交给 reqwest query）。
+    let args = vec!["--load-extension=C:\\data\\muse-extension\\1.0".to_string()];
+    let query = start_query("u1", &args);
+    assert_eq!(query.len(), 2);
+    assert_eq!(query[1].0, "launch_args");
+    let parsed: Vec<String> = serde_json::from_str(&query[1].1).unwrap();
+    assert_eq!(parsed, args);
   }
 
   #[test]

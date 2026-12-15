@@ -37,24 +37,85 @@ impl SessionManager {
     crate::aliasmode::ensure_running(&api_base).await
   }
 
+  /// Muse 扩展启动参数：开关开且已装时带 --load-extension=<解包目录>，
+  /// 否则为空。所有经叠号启动环境的路径统一走这里，保证不漏。
+  /// 已运行环境 start 返回现有实例、参数不生效，须关闭后重新打开。
+  async fn aliasmode_launch_args(&self) -> Vec<String> {
+    let (enabled, app_data_dir) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.aliasmode_muse_extension,
+        locked.app_data_dir.clone(),
+      )
+    };
+    let dir = crate::muse_extension::installed_dir(&app_data_dir);
+    crate::muse_extension::build_launch_args(enabled, dir.as_deref())
+  }
+
   /// 启动环境：仅连接类失败（AliasMode 没开/端口不对）才自动拉起后重试一次；
   /// 业务错误（云同步待处理、环境不存在等）直接返回，重试只会反复撞同一拦截。
   async fn aliasmode_start_with_launch_retry(
+    &self,
     api_base: &str,
     profile_id: &str,
   ) -> Result<(), String> {
-    match crate::aliasmode::start_profile(api_base, profile_id).await {
+    let launch_args = self.aliasmode_launch_args().await;
+    match crate::aliasmode::start_profile(api_base, profile_id, &launch_args).await {
       Ok(()) => Ok(()),
       Err(err) if crate::aliasmode::is_connection_failure(&err) => {
         let ensured = crate::aliasmode::ensure_running(api_base).await;
         if ensured.connected {
-          crate::aliasmode::start_profile(api_base, profile_id).await
+          crate::aliasmode::start_profile(api_base, profile_id, &launch_args).await
         } else {
           Err(err)
         }
       }
       Err(err) => Err(err),
     }
+  }
+
+  /// Muse 扩展状态（已装版本/开关），设置页状态行用。
+  pub async fn aliasmode_muse_extension_status(
+    &self,
+  ) -> crate::muse_extension::MuseExtensionStatus {
+    let (enabled, app_data_dir) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.store.settings.aliasmode_muse_extension,
+        locked.app_data_dir.clone(),
+      )
+    };
+    crate::muse_extension::status(&app_data_dir, enabled)
+  }
+
+  /// 一键安装 Muse 扩展：下载官方 crx 解包到 app data，并开启设置。
+  /// 已运行的环境不会立刻带上扩展，须关闭后重新打开（前端提示+状态卡重启按钮）。
+  pub async fn aliasmode_install_muse_extension(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Result<crate::muse_extension::MuseExtensionInstallResult, String> {
+    let app_data_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.clone()
+    };
+    let result = crate::muse_extension::download_and_install(&app_data_dir).await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let previous = locked.store.settings.clone();
+      locked.store.settings.aliasmode_muse_extension = true;
+      if let Err(err) = locked.persist_metadata() {
+        locked.store.settings = previous;
+        return Err(err);
+      }
+      self.mark_store_dirty();
+      locked.notice = Some(format!(
+        "已安装 Muse 扩展 v{} 并启用；已打开的环境需关闭后重新打开才生效",
+        result.version
+      ));
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(result)
   }
 
   /// 一键下载安装 AliasMode：下载官方安装包到 app data 并打开安装向导。
@@ -187,7 +248,7 @@ impl SessionManager {
     };
     // HTTP 请求在锁外执行。连接失败才自动拉起重试；业务错误写入内嵌状态，
     // 标题行/占位区据此如实显示失败原因，不再假装「运行中·正在内嵌」。
-    if let Err(err) = Self::aliasmode_start_with_launch_retry(&api_base, &profile_id).await {
+    if let Err(err) = self.aliasmode_start_with_launch_retry(&api_base, &profile_id).await {
       crate::aliasmode_embed::set_error(&profile_id, err.clone());
       return Err(err);
     }
@@ -300,7 +361,10 @@ impl SessionManager {
             start_refreshed = true;
             // start 返回业务错误（云同步待处理等）：环境根本没打开，
             // 继续轮询找窗口无意义，立即停并把原因写进内嵌状态显示。
-            if let Err(err) = crate::aliasmode::start_profile(&api_base, profile_id).await {
+            let launch_args = self.aliasmode_launch_args().await;
+            if let Err(err) =
+              crate::aliasmode::start_profile(&api_base, profile_id, &launch_args).await
+            {
               if !crate::aliasmode::is_connection_failure(&err) {
                 crate::aliasmode_embed::set_error(profile_id, err.clone());
                 return Err(err);
@@ -411,7 +475,7 @@ impl SessionManager {
       return Err("内嵌显示仅支持 Windows".to_string());
     }
     crate::aliasmode_embed::clear_error(&profile_id);
-    if let Err(err) = Self::aliasmode_start_with_launch_retry(&api_base, &profile_id).await {
+    if let Err(err) = self.aliasmode_start_with_launch_retry(&api_base, &profile_id).await {
       // 启动被业务错误拦截（云同步待处理等）：原因进内嵌状态，前端停轮询如实显示。
       crate::aliasmode_embed::set_error(&profile_id, err.clone());
       return Err(err);
@@ -436,7 +500,8 @@ impl SessionManager {
     Ok(crate::aliasmode_embed::state_for(&profile_id))
   }
 
-  /// 保存 AliasMode 全局设置（总开关 / 接口地址 / 切走关闭 / 内嵌显示）。
+  /// 保存 AliasMode 全局设置（总开关 / 接口地址 / 切走关闭 / 内嵌显示 / Muse 扩展）。
+  /// muse_extension 为 None 时保持现值（兼容不带该参数的旧调用方）。
   pub async fn aliasmode_update_settings(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -444,6 +509,7 @@ impl SessionManager {
     api_base: &str,
     close_on_switch: bool,
     embed_window: bool,
+    muse_extension: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
     let clean_base = crate::aliasmode::normalize_api_base(api_base)?;
     let snap = {
@@ -453,6 +519,9 @@ impl SessionManager {
       locked.store.settings.aliasmode_api_base = clean_base;
       locked.store.settings.aliasmode_close_on_switch = close_on_switch;
       locked.store.settings.aliasmode_embed_window = embed_window;
+      if let Some(muse_extension) = muse_extension {
+        locked.store.settings.aliasmode_muse_extension = muse_extension;
+      }
       if let Err(err) = locked.persist_metadata() {
         locked.store.settings = previous;
         return Err(err);
@@ -487,7 +556,7 @@ impl SessionManager {
         let app_bg = app.clone();
         tauri::async_runtime::spawn(async move {
           let api_base = mgr.aliasmode_api_base().await;
-          match Self::aliasmode_start_with_launch_retry(&api_base, &profile_id).await {
+          match mgr.aliasmode_start_with_launch_retry(&api_base, &profile_id).await {
             Ok(()) => {
               let _ = mgr.aliasmode_try_embed(&app_bg, &profile_id).await;
             }
@@ -532,7 +601,7 @@ impl SessionManager {
       }
       if let Some(id) = target_profile_id {
         // 连接失败才自动拉起重试；业务错误（云同步待处理等）不反复重试 start。
-        let start_result = Self::aliasmode_start_with_launch_retry(&api_base, &id).await;
+        let start_result = mgr.aliasmode_start_with_launch_retry(&api_base, &id).await;
         match start_result {
           Ok(()) => {
             crate::aliasmode_embed::clear_error(&id);
@@ -734,7 +803,7 @@ impl SessionManager {
   #[cfg(desktop)]
   pub async fn web_console_profile_start(&self, profile_id: &str) -> Result<(), String> {
     let api_base = self.aliasmode_api_base().await;
-    Self::aliasmode_start_with_launch_retry(&api_base, profile_id).await
+    self.aliasmode_start_with_launch_retry(&api_base, profile_id).await
   }
 
   #[cfg(desktop)]
