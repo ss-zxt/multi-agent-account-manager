@@ -97,7 +97,21 @@ fn classify_envelope_error(msg: &str) -> String {
   }
   let lower = clean.to_ascii_lowercase();
   let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
-  if has(&[
+  // AliasMode cloud-browser.ts 原文（CLOUD_PROFILE_OPEN_ERROR / RESAVE_PENDING_ERROR /
+  // CAPTURE_KEPT_OPEN_ERROR / "Cloud profile open failed at <stage> (<code>)…"）。
+  // 必须排在 already open 等泛化分支之前，否则语义被吞。
+  if has(&["open in another session"]) {
+    "该云端环境已在另一个会话打开（另一台设备或另一个 AliasMode 窗口），请先在那边关闭；若那边浏览器已经关了，稍等几秒再重试（云端租约释放需要一点时间）"
+      .to_string()
+  } else if has(&["still being saved to cloud"]) {
+    "该环境上次会话还在保存到云端，请稍等片刻再重试".to_string()
+  } else if has(&["could not save this profile's session"]) {
+    "该环境会话保存失败，浏览器保持打开状态；请到 AliasMode 主窗口再关一次该环境".to_string()
+  } else if has(&["cloud profile open failed"]) {
+    format!(
+      "云端环境打开失败，请先在 AliasMode 主窗口手动打开该环境看具体提示，解决后回来点「重新嵌入」；若刚关掉该环境，稍等几秒再重试（原文：{clean}）"
+    )
+  } else if has(&[
     "pending cloud synchronization",
     "pending cloud sync",
     "cloud synchronization must be resolved",
@@ -1250,6 +1264,24 @@ mod tests {
     assert!(classify_envelope_error("Profile is not running").contains("未在运行"));
     assert!(classify_envelope_error("Profile is locked").contains("被占用"));
     assert!(classify_envelope_error("Unauthorized").contains("重新登录"));
+    // AliasMode cloud-browser.ts 原文映射。
+    assert!(classify_envelope_error(
+      "This Cloud profile is open in another session. Close it there, or try again shortly if that browser already closed."
+    )
+    .contains("另一个会话"));
+    assert!(classify_envelope_error(
+      "This profile's last session from this device is still being saved to Cloud. Try again shortly."
+    )
+    .contains("保存到云端"));
+    assert!(classify_envelope_error(
+      "Could not save this profile's session, so its browser stays open. Try closing it again."
+    )
+    .contains("保存失败"));
+    let failed = classify_envelope_error(
+      "Cloud profile open failed at cloud_registration (profile_open)",
+    );
+    assert!(failed.contains("云端环境打开失败"));
+    assert!(failed.contains("cloud_registration"), "保留原文阶段供排查");
     // 未知错误保留原文。
     assert_eq!(
       classify_envelope_error("something unexpected"),

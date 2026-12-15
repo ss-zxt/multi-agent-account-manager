@@ -2867,7 +2867,8 @@ function showInlineNotice(text: string): void {
 function scheduleDesktopNoticeDismiss(text: string): void {
   clearDesktopNoticeTimer();
   const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(text);
-  const delayMs = isErr ? 5000 : 2800;
+  // 错误全文可能较长（环境启动失败带操作指引），停留久一点够读完；悬停不消失。
+  const delayMs = isErr ? 12000 : 2800;
   desktopNoticeTimer = window.setTimeout(() => {
     desktopNoticeTimer = undefined;
     if (desktopNoticeHovering) return;
@@ -2889,6 +2890,21 @@ function syncDesktopNoticeAutoDismiss(state: ManagerSnapshot): void {
     lastDesktopNoticeText = cur;
     desktopNoticeHovering = false;
     scheduleDesktopNoticeDismiss(cur);
+    // 环境启动失败发生在后端后台：用户已停在该账号上时前端不再轮询内嵌状态，
+    // 占位区会停在旧提示（如弹出失败）。收到失败通知立刻清旧错误并刷新内嵌
+    // 状态，让标题行显示「启动失败」、占位区红框显示最新完整原因。
+    if (cur.includes("AliasMode 环境启动失败")) {
+      aliasmodeStageError = "";
+      const active = state.activeAccount;
+      const acc = active
+        ? state.accounts.find(
+            (a) => a.providerId === active.providerId && a.uuid === active.uuid
+          )
+        : undefined;
+      if (acc && isAliasmodeAccount(acc)) {
+        void refreshAliasmodeEmbedState(acc).then(() => rerenderPreservingScroll());
+      }
+    }
   }
 }
 
@@ -10775,7 +10791,9 @@ function aliasmodeStageStatus(acc: AccountRecord): {
       : startError
         ? startError.includes("云同步")
           ? t("云同步待处理")
-          : t("见下方原因")
+          : startError.includes("另一个会话")
+            ? t("已在别处打开")
+            : t("见下方原因")
         : embed?.error
           ? t("内嵌失败，已回退独立窗口")
           : t("正在内嵌…");
@@ -22034,7 +22052,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         uuid,
       });
     } catch (err) {
-      aliasmodeStageError = String(err);
+      // 弹出失败是一次性操作提示，走 toast；不要写进占位区错误，
+      // 否则会盖住/冒充环境启动失败的最新原因。
+      showInlineNotice(String(err));
     } finally {
       aliasmodeStageBusy = false;
       render();

@@ -1555,6 +1555,7 @@ export const english = {
   "环境窗口内嵌后会显示在这里；没出现时点标题行「重新嵌入」，或在独立窗口里继续使用。": "The profile window will appear here once embedded. If it doesn't, click Re-embed in the title bar or keep using the separate window.",
   "云同步待处理": "Cloud sync pending",
   "见下方原因": "See reason below",
+  "已在别处打开": "Open elsewhere",
   "打开 AliasMode": "Open AliasMode",
   "在 AliasMode 主窗口解决上面的问题后，回来点标题行「重新嵌入」。": "Resolve the issue above in the AliasMode main window, then come back and click Re-embed in the title bar.",
   "在浏览器打开完整镜像": "Open full mirror in browser",

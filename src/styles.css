@@ -9773,6 +9773,26 @@ body,
 .wx-desktop > .wx-top-toast.is-error,
 .wx-mobile > .wx-top-toast.is-error {
   border-color: rgba(239, 68, 68, 0.35);
+  /* 错误原因要看得全：加宽、允许换行多行显示，不再单行省略号截断。 */
+  height: auto;
+  min-height: 32px;
+  max-width: min(720px, calc(100vw - 120px));
+  padding-top: 7px;
+  padding-bottom: 7px;
+  border-radius: 16px;
+  align-items: flex-start;
+}
+
+.wx-top-toast.is-error .wx-top-toast-dot {
+  margin-top: 5px;
+}
+
+.wx-top-toast.is-error .wx-top-toast-text {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.5;
 }
 
 .wx-top-toast-dot {
