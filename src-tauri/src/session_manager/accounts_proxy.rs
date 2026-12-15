@@ -350,8 +350,32 @@ impl SessionManager {
       self.inner.lock().await.store.settings.relay_proxy.enable_ipv6
     };
     let result = if let Some(node) = subscription_node {
-      crate::mihomo_sidecar::probe_node_quality_temp(app, &node, bypass_tun, enable_ipv6, None)
-        .await?
+      // 中转节点测质量需要把 dialer-proxy 依赖一并带进临时配置。
+      let pool_nodes: Vec<SubscriptionNode> = match pool_id.map(str::trim).filter(|v| !v.is_empty())
+      {
+        Some(pid) => {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .proxy_pools
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.subscription_nodes.clone())
+            .unwrap_or_default()
+        }
+        None => Vec::new(),
+      };
+      let all_refs: Vec<&SubscriptionNode> = pool_nodes.iter().collect();
+      let deps = crate::mihomo_sidecar::collect_dialer_dependencies(&[&node], &all_refs);
+      crate::mihomo_sidecar::probe_node_quality_temp(
+        app,
+        &node,
+        &deps,
+        bypass_tun,
+        enable_ipv6,
+        None,
+      )
+      .await?
     } else if let Some(raw) = raw_proxy.map(str::trim).filter(|s| !s.is_empty()) {
       let resolved = platform::resolve_proxy_url_template(raw, "muse", "probe000", Some("probe"));
       platform::probe_proxy_ip_quality(&resolved, None).await?

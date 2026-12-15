@@ -1590,4 +1590,12 @@ export const english = {
   "Muse 扩展已启用。若环境是在启用前打开的，工具栏没有 Muse 图标时，点「重启环境」关闭后重新打开即可带上扩展（Alt+Shift+C 打开侧边栏，每个环境各自登录 Muse 账号）。": "The Muse extension is enabled. If this profile was opened before enabling and has no Muse toolbar icon, click Restart profile to close and reopen it with the extension (Alt+Shift+C opens the side panel; each profile signs in to its own Muse account).",
   "重启环境（带 Muse 扩展）": "Restart profile (with Muse extension)",
   "Muse 扩展已启用：打开环境后工具栏会出现 Muse 图标，Alt+Shift+C 打开侧边栏，每个环境各自登录 Muse 账号。": "Muse extension enabled: after opening the profile, the Muse icon appears in the toolbar. Press Alt+Shift+C for the side panel; each profile signs in to its own Muse account.",
+  "中转缺失": "No relay",
+  "已剔除": "Excluded",
+  "DNS失败": "DNS failed",
+  "TLS失败": "TLS failed",
+  "被拒绝": "Refused",
+  "被重置": "Reset",
+  "整池测速全失败，且有节点缺中转目标：这类订阅的落地节点需经中转入口才能连通。先重新拉取订阅（新版会保留订阅自带的中转链）；仍不行就在本页上方开启「全局前置线路代理」，选一个能直连的池/节点作前置中转再测。鼠标悬停节点右侧徽标可看每条失败原因全文。": "All nodes failed the speed test and some are missing their relay target: landing nodes in this kind of subscription only connect through a relay entry. Re-fetch the subscription first (this version preserves the subscription's own relay chain); if that still fails, enable the global front relay proxy above and pick a directly reachable pool/node as the relay, then test again. Hover a node's badge to see the full failure reason.",
+  "整池测速全失败：鼠标悬停节点右侧徽标看失败原因全文（超时/DNS失败/TLS失败/被拒绝）。若多为超时，这类订阅入口可能不可直连，需在上方开启「全局前置线路代理」配一个能直连的池/节点作中转；也可先在官方客户端验证同一订阅能否连通，排除订阅本身失效。": "All nodes failed the speed test: hover a node's badge to see the full failure reason (timeout / DNS / TLS / refused). If most are timeouts, this subscription's entries may not be directly reachable — enable the global front relay proxy above with a directly reachable pool/node as relay. You can also verify the same subscription in the official client to rule out a dead subscription.",
 } as const;

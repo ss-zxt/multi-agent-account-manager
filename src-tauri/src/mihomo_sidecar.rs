@@ -2,7 +2,7 @@ use crate::storage::{ProxyPool, SubscriptionNode};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use url::Url;
 
@@ -639,6 +639,128 @@ fn clash_proxy_to_node(obj: &Value, name_prefix: Option<&str>) -> Option<Subscri
   Some(make_node(&raw_type, name, server, port, outbound))
 }
 
+
+/// 从订阅根对象提取 proxy-groups：组名 -> 成员名列表。
+/// 中转类机场的落地节点常带 dialer-proxy 指向分组，不解析分组就会把中转链弄丢，
+/// 落地入口不可直连时表现为整池超时/失败。
+fn extract_proxy_groups(root: &Value) -> HashMap<String, Vec<String>> {
+  let mut groups = HashMap::new();
+  let Some(arr) = root.get("proxy-groups").and_then(|v| v.as_array()) else {
+    return groups;
+  };
+  for g in arr {
+    let Some(name) = g.get("name").and_then(val_as_str).filter(|n| !n.trim().is_empty()) else {
+      continue;
+    };
+    let members: Vec<String> = g
+      .get("proxies")
+      .and_then(|v| v.as_array())
+      .map(|a| a.iter().filter_map(val_as_str).collect())
+      .unwrap_or_default();
+    if !members.is_empty() {
+      groups.insert(name, members);
+    }
+  }
+  groups
+}
+
+/// 把 dialer-proxy 目标归一到具体节点名：直指节点原样保留；指向分组时取
+/// 第一个能落到节点的成员（递归，跳过 DIRECT/REJECT 等内置项）。
+/// 解析不了保留原文，生成配置时再剔除并在测速结果里报「中转目标缺失」。
+fn resolve_dialer_proxies(nodes: &mut [SubscriptionNode], groups: &HashMap<String, Vec<String>>) {
+  let node_names: HashSet<String> = nodes.iter().map(|n| n.name.clone()).collect();
+  fn resolve(
+    target: &str,
+    node_names: &HashSet<String>,
+    groups: &HashMap<String, Vec<String>>,
+    depth: usize,
+    visited: &mut HashSet<String>,
+  ) -> Option<String> {
+    let t = target.trim();
+    if t.is_empty() || depth > 5 {
+      return None;
+    }
+    if node_names.contains(t) {
+      return Some(t.to_string());
+    }
+    if matches!(
+      t.to_ascii_uppercase().as_str(),
+      "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
+    ) {
+      return None;
+    }
+    if !visited.insert(t.to_string()) {
+      return None;
+    }
+    let members = groups.get(t)?;
+    for m in members {
+      if let Some(hit) = resolve(m, node_names, groups, depth + 1, visited) {
+        return Some(hit);
+      }
+    }
+    None
+  }
+  for node in nodes.iter_mut() {
+    let Some(target) = node
+      .outbound
+      .get("dialer-proxy")
+      .and_then(val_as_str)
+      .filter(|t| !t.trim().is_empty())
+    else {
+      continue;
+    };
+    if target.trim() == node.name {
+      if let Some(map) = node.outbound.as_object_mut() {
+        map.remove("dialer-proxy");
+      }
+      continue;
+    }
+    if let Some(resolved) = resolve(&target, &node_names, groups, 0, &mut HashSet::new()) {
+      if resolved != node.name {
+        if let Some(map) = node.outbound.as_object_mut() {
+          map.insert("dialer-proxy".to_string(), json!(resolved));
+        }
+      }
+    }
+  }
+}
+
+/// 节点声明的中转目标名（dialer-proxy），无则 None。
+pub fn node_dialer_target(node: &SubscriptionNode) -> Option<String> {
+  node
+    .outbound
+    .get("dialer-proxy")
+    .and_then(val_as_str)
+    .map(|t| t.trim().to_string())
+    .filter(|t| !t.is_empty() && t != &node.name)
+}
+
+/// 收集选中节点依赖的中转节点（递归）：目标可能未勾选/已禁用，
+/// 但生成 mihomo 配置时必须一并带上，否则中转链断裂、整池测速超时。
+pub fn collect_dialer_dependencies<'a>(
+  selected: &[&'a SubscriptionNode],
+  all: &[&'a SubscriptionNode],
+) -> Vec<&'a SubscriptionNode> {
+  let by_name: HashMap<&str, &SubscriptionNode> =
+    all.iter().map(|n| (n.name.as_str(), *n)).collect();
+  let mut have: HashSet<&str> = selected.iter().map(|n| n.id.as_str()).collect();
+  let mut deps: Vec<&SubscriptionNode> = Vec::new();
+  let mut queue: Vec<&SubscriptionNode> = selected.to_vec();
+  while let Some(node) = queue.pop() {
+    let Some(target) = node_dialer_target(node) else {
+      continue;
+    };
+    let Some(dep) = by_name.get(target.as_str()).copied() else {
+      continue;
+    };
+    if have.insert(dep.id.as_str()) && validate_node(dep).is_none() {
+      deps.push(dep);
+      queue.push(dep);
+    }
+  }
+  deps
+}
+
 /// 旧版已存的 sing-box 格式 outbound（server_port/tls 对象/transport 对象）
 /// 在运行时转换回 clash proxy；新格式（有 port 或 peers）原样返回。
 /// 转换不了返回 Err，调用方必须报错提示重新拉取订阅，禁止静默直连。
@@ -773,6 +895,60 @@ pub fn validate_node(node: &SubscriptionNode) -> Option<String> {
   match normalize_node_proxy(node) {
     Ok(raw) => validate_clash_proxy(&raw),
     Err(e) => Some(e),
+  }
+}
+
+
+/// 把 mihomo delay 接口的英文失败原因分类成中文诊断，保留原文。
+/// 徽标短标签由前端按分类词匹配，悬停显示全文。
+pub fn classify_delay_error(msg: &str, status: u16) -> String {
+  let low = msg.to_ascii_lowercase();
+  let category = if status == 504
+    || low.contains("timeout")
+    || low.contains("deadline exceeded")
+    || low.contains("i/o timeout")
+  {
+    "连接超时（入口不可直连、需中转，或入口被墙/限速）"
+  } else if low.contains("no such host")
+    || low.contains("dns")
+    || low.contains("lookup")
+    || low.contains("resolve")
+    || low.contains("name resolution")
+  {
+    "DNS解析失败（节点域名解析不到或被污染）"
+  } else if low.contains("connection refused") || low.contains("actively refused") {
+    "连接被拒绝（入口端口未开放或节点已下线）"
+  } else if low.contains("connection reset")
+    || low.contains("broken pipe")
+    || low.contains("eof")
+    || low.contains("forcibly closed")
+  {
+    "连接被重置（可能被拦截，或协议/参数不匹配）"
+  } else if low.contains("tls")
+    || low.contains("certificate")
+    || low.contains("handshake")
+    || low.contains("reality")
+    || low.contains("x509")
+  {
+    "TLS/Reality握手失败（检查 servername、public-key、flow 是否与订阅一致）"
+  } else if low.contains("authentication")
+    || low.contains("unauthorized")
+    || low.contains("407")
+    || low.contains("invalid uuid")
+    || low.contains("user not found")
+  {
+    "鉴权失败（uuid/密码可能已失效，重新拉取订阅）"
+  } else if low.contains("unreachable") || low.contains("no route") {
+    "网络不可达（本机到入口无路由，检查 TUN/前置代理）"
+  } else if msg.trim().is_empty() {
+    return format!("节点不可用 (HTTP {status})");
+  } else {
+    return format!("节点不可用: {msg}");
+  };
+  if msg.trim().is_empty() || msg.eq_ignore_ascii_case("timeout") {
+    category.to_string()
+  } else {
+    format!("{category}（原文: {msg}）")
   }
 }
 
@@ -1844,6 +2020,7 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
           }
         }
         if !nodes.is_empty() {
+          resolve_dialer_proxies(&mut nodes, &extract_proxy_groups(&json_val));
           return Ok(nodes);
         }
       }
@@ -1875,6 +2052,15 @@ pub fn parse_subscription_content(raw: &str) -> Result<Vec<SubscriptionNode>, St
           }
         }
         if !nodes.is_empty() {
+          // 整份 YAML 解析成功时分组就在 yaml_val 里；走段截取 fallback 时
+          // 单独再截 proxy-groups 段，保住 dialer-proxy 中转链。
+          let mut groups = extract_proxy_groups(&yaml_val);
+          if groups.is_empty() {
+            if let Some(gv) = parse_yaml_with_section_fallback(trimmed, "proxy-groups") {
+              groups = extract_proxy_groups(&gv);
+            }
+          }
+          resolve_dialer_proxies(&mut nodes, &groups);
           return Ok(nodes);
         }
       }
@@ -1977,13 +2163,38 @@ pub fn merge_provider_nodes(
         }
       }
     }
+    if !parsed.is_empty() {
+      // 节点名已加前缀，dialer-proxy 目标与分组名/成员名同步加前缀再归一。
+      let raw_groups = extract_proxy_groups(&yaml_val);
+      let groups: HashMap<String, Vec<String>> = raw_groups
+        .into_iter()
+        .map(|(k, v)| {
+          (
+            format!("{prefix}{k}"),
+            v.into_iter().map(|m| format!("{prefix}{m}")).collect(),
+          )
+        })
+        .collect();
+      for node in parsed.iter_mut() {
+        if let Some(target) = node_dialer_target(node) {
+          if let Some(map) = node.outbound.as_object_mut() {
+            map.insert("dialer-proxy".to_string(), json!(format!("{prefix}{target}")));
+          }
+        }
+      }
+      resolve_dialer_proxies(&mut parsed, &groups);
+    }
   }
   if parsed.is_empty() {
     if let Ok(list) = parse_subscription_content(trimmed) {
       for mut node in list {
         node.name = format!("{prefix}{}", node.name);
+        let dialer = node_dialer_target(&node);
         if let Some(map) = node.outbound.as_object_mut() {
           map.insert("name".to_string(), json!(node.name));
+          if let Some(target) = dialer {
+            map.insert("dialer-proxy".to_string(), json!(format!("{prefix}{target}")));
+          }
         }
         node.id = stable_node_id(&node.protocol, &node.server, node.port, &node.name);
         parsed.push(node);
@@ -2639,14 +2850,23 @@ fn prepare_clash_proxy(
   raw: &Value,
   name: &str,
   interface_name: Option<&str>,
+  dialer_proxy: Option<&str>,
 ) -> Value {
   let mut map = match raw.clone() {
     Value::Object(m) => m,
     _ => serde_json::Map::new(),
   };
   map.insert("name".to_string(), json!(name));
-  // 原订阅的 dialer-proxy 可能指向未包含的分组，去掉避免 mihomo 启动失败
-  map.remove("dialer-proxy");
+  // dialer-proxy 只保留已确认在同一份配置里的中转目标（调用方传入去重后的
+  // 目标名）；目标缺失时去掉避免 mihomo 启动失败，测速结果另行报中转缺失。
+  match dialer_proxy.map(str::trim).filter(|d| !d.is_empty() && *d != name) {
+    Some(d) => {
+      map.insert("dialer-proxy".to_string(), json!(d));
+    }
+    None => {
+      map.remove("dialer-proxy");
+    }
+  }
   map.remove("tag");
   map.remove("detour");
   map.remove("bind_interface");
@@ -2680,9 +2900,12 @@ fn mihomo_base_config(
       "ipv6": enable_ipv6,
       "enhanced-mode": "normal",
       "respect-rules": false,
+      // 节点域名走 DoH 解析：明文 UDP 53 在部分网络会被污染/劫持，
+      // 域名型入口（中转机场常见）解析错 IP 就整池超时。default-nameserver
+      // 只负责解析 DoH 服务器本身的域名，必须是 IP。
       "default-nameserver": ["223.5.5.5", "119.29.29.29"],
-      "nameserver": ["223.5.5.5", "119.29.29.29"],
-      "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
+      "nameserver": ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query", "223.5.5.5"],
+      "proxy-server-nameserver": ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
       "fallback-filter": { "geoip": false }
     }),
   );
@@ -2709,11 +2932,28 @@ pub fn build_mihomo_config(
   let mut rules: Vec<Value> = Vec::new();
   let mut proxy_names: Vec<String> = Vec::new();
 
+  // 先给全部条目（含 port=0 的中转依赖节点）分配去重名，再逐个生成，
+  // dialer-proxy 才能指向同配置内的目标。port=0 表示只作中转依赖、
+  // 不开 listener（目标未勾选时也必须带上，否则中转链断裂）。
+  let entry_names: Vec<String> = entries
+    .iter()
+    .map(|(_, node, _)| unique_proxy_name(&node.name, &mut used_names))
+    .collect();
+  let name_by_original: HashMap<&str, &str> = entries
+    .iter()
+    .zip(entry_names.iter())
+    .map(|((_, node, _), uniq)| (node.name.as_str(), uniq.as_str()))
+    .collect();
   for (idx, (port, node, bypass_tun)) in entries.iter().enumerate() {
     let raw = normalize_node_proxy(node)?;
-    let name = unique_proxy_name(&node.name, &mut used_names);
+    let name = entry_names[idx].clone();
     let iface = if *bypass_tun { bypass_iface } else { None };
-    proxies.push(prepare_clash_proxy(&raw, &name, iface));
+    let dialer = node_dialer_target(node)
+      .and_then(|t| name_by_original.get(t.as_str()).map(|v| (*v).to_string()));
+    proxies.push(prepare_clash_proxy(&raw, &name, iface, dialer.as_deref()));
+    if *port == 0 {
+      continue;
+    }
     let in_name = format!("in_{idx}");
     listeners.push(json!({
       "name": in_name,
@@ -2738,7 +2978,7 @@ pub fn build_mihomo_config(
       relay_spec.outbound.clone()
     };
     let iface = if relay_spec.bypass_tun { bypass_iface } else { None };
-    proxies.push(prepare_clash_proxy(&relay_raw, &relay_name, iface));
+    proxies.push(prepare_clash_proxy(&relay_raw, &relay_name, iface, None));
     if let Some(rp) = relay_port {
       listeners.push(json!({
         "name": "in_relay",
@@ -2780,6 +3020,7 @@ pub fn build_mihomo_config(
 #[cfg(any(desktop, test))]
 pub fn build_mihomo_test_config(
   nodes: &[&SubscriptionNode],
+  deps: &[&SubscriptionNode],
   controller_port: u16,
   secret: &str,
   bypass_iface: Option<&str>,
@@ -2788,13 +3029,33 @@ pub fn build_mihomo_test_config(
   let mut used_names: HashSet<String> = HashSet::new();
   let mut proxies: Vec<Value> = Vec::new();
   let mut proxy_names: Vec<String> = Vec::new();
-  for node in nodes {
+  let all: Vec<&SubscriptionNode> = nodes.iter().chain(deps.iter()).copied().collect();
+  let all_names: Vec<String> = all
+    .iter()
+    .map(|n| unique_proxy_name(&n.name, &mut used_names))
+    .collect();
+  let name_by_original: HashMap<&str, &str> = all
+    .iter()
+    .zip(all_names.iter())
+    .map(|(n, uniq)| (n.name.as_str(), uniq.as_str()))
+    .collect();
+  for (idx, node) in all.iter().enumerate() {
     let raw = normalize_node_proxy(node)?;
-    let name = unique_proxy_name(&node.name, &mut used_names);
-    proxies.push(prepare_clash_proxy(&raw, &name, bypass_iface));
-    proxy_names.push(name);
+    let dialer = node_dialer_target(node)
+      .and_then(|t| name_by_original.get(t.as_str()).map(|v| (*v).to_string()));
+    proxies.push(prepare_clash_proxy(
+      &raw,
+      &all_names[idx],
+      bypass_iface,
+      dialer.as_deref(),
+    ));
+    if idx < nodes.len() {
+      proxy_names.push(all_names[idx].clone());
+    }
   }
   let mut root = mihomo_base_config(controller_port, secret, enable_ipv6);
+  // 测速专用：日志开到 info，全失败时能把 dial/DNS 原因带回结果里。
+  root.insert("log-level".to_string(), json!("info"));
   root.insert("proxies".to_string(), json!(proxies));
   root.insert("rules".to_string(), json!(["MATCH,DIRECT"]));
   Ok(MihomoConfig {
@@ -3520,6 +3781,21 @@ mod desktop_runtime {
       hasher.update(node.outbound.to_string().as_bytes());
       hasher.update(b"\n");
     }
+    {
+      let selected: Vec<&SubscriptionNode> =
+        flat_items.iter().map(|(_, n, _)| *n).collect();
+      let all_nodes: Vec<&SubscriptionNode> = pools
+        .iter()
+        .flat_map(|pool| pool.subscription_nodes.iter())
+        .collect();
+      for dep in collect_dialer_dependencies(&selected, &all_nodes) {
+        hasher.update(b"DEP|");
+        hasher.update(dep.id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(dep.outbound.to_string().as_bytes());
+        hasher.update(b"\n");
+      }
+    }
     if let Some(ref rs) = relay_spec {
       hasher.update(b"RELAY|");
       hasher.update(if rs.bypass_tun { b"1" } else { b"0" });
@@ -3571,11 +3847,24 @@ mod desktop_runtime {
     let chain_ports = &ports[cursor..cursor + chained_specs.len()];
     let controller_port = ports[ports.len() - 1];
 
-    let cfg_entries: Vec<(u16, &SubscriptionNode, bool)> = pool_ports
+    let mut cfg_entries: Vec<(u16, &SubscriptionNode, bool)> = pool_ports
       .iter()
       .zip(flat_items.iter())
       .map(|(p, (_, n, bypass))| (*p, *n, *bypass))
       .collect();
+    // 中转依赖节点（可能未勾选）以 port=0 一并进配置，只作 dialer-proxy
+    // 目标不开 listener；缺了它们落地节点整池超时。
+    {
+      let selected: Vec<&SubscriptionNode> =
+        flat_items.iter().map(|(_, n, _)| *n).collect();
+      let all_nodes: Vec<&SubscriptionNode> = pools
+        .iter()
+        .flat_map(|pool| pool.subscription_nodes.iter())
+        .collect();
+      for dep in collect_dialer_dependencies(&selected, &all_nodes) {
+        cfg_entries.push((0, dep, any_bypass));
+      }
+    }
     let chained_entries: Vec<(u16, &ChainedAccountSpec)> = chain_ports
       .iter()
       .zip(chained_specs.iter())
@@ -3827,12 +4116,20 @@ mod desktop_runtime {
   pub async fn probe_node_quality_temp(
     app: &AppHandle,
     node: &SubscriptionNode,
+    deps: &[&SubscriptionNode],
     bypass_tun: bool,
     enable_ipv6: bool,
     account_timezone: Option<&str>,
   ) -> Result<crate::platform::ProxyIpQuality, String> {
     if let Some(reason) = validate_node(node) {
       return Err(format!("节点「{}」配置不完整（{reason}）", node.name));
+    }
+    if let Some(target) = node_dialer_target(node) {
+      if !deps.iter().any(|d| d.name == target) {
+        return Err(format!(
+          "中转目标缺失：该节点需经「{target}」中转，但当前池里找不到该节点/分组。请重新拉取订阅，或给代理池配全局前置线路中转后再测质量"
+        ));
+      }
     }
     let bin = resolve_mihomo_binary()?;
     let ports = allocate_free_ports(2)?;
@@ -3843,7 +4140,10 @@ mod desktop_runtime {
     } else {
       None
     };
-    let entries = [(port, node, bypass_tun)];
+    let mut entries: Vec<(u16, &SubscriptionNode, bool)> = vec![(port, node, bypass_tun)];
+    for dep in deps {
+      entries.push((0, dep, bypass_tun));
+    }
     let secret = new_controller_secret();
     let built = build_mihomo_config(
       &entries,
@@ -3887,6 +4187,7 @@ mod desktop_runtime {
     app: &AppHandle,
     bin: &PathBuf,
     active: &[&SubscriptionNode],
+    deps: &[&SubscriptionNode],
     bypass_iface: Option<&str>,
     enable_ipv6: bool,
   ) -> Result<Vec<(String, String, Result<(u64, String), String>)>, String> {
@@ -3897,8 +4198,29 @@ mod desktop_runtime {
       .first()
       .ok_or_else(|| "分配本地测速端口失败".to_string())?;
     let secret = new_controller_secret();
-    let built =
-      build_mihomo_test_config(active, clash_api_port, &secret, bypass_iface, enable_ipv6)?;
+    let built = build_mihomo_test_config(
+      active,
+      deps,
+      clash_api_port,
+      &secret,
+      bypass_iface,
+      enable_ipv6,
+    )?;
+    // 声明了中转但目标不在配置里的节点：直连测速大概率超时，
+    // 失败时把原因说清，而不是只给一个「超时」。
+    let present_names: HashSet<&str> = active
+      .iter()
+      .chain(deps.iter())
+      .map(|n| n.name.as_str())
+      .collect();
+    let missing_dialer: HashMap<String, String> = active
+      .iter()
+      .filter_map(|n| {
+        node_dialer_target(n)
+          .filter(|t| !present_names.contains(t.as_str()))
+          .map(|t| (n.id.clone(), t))
+      })
+      .collect();
     let proxy_names = built.proxy_names.clone();
     let (work_dir, cfg_path) = write_mihomo_config(app, "mihomo-test", &built.config)?;
 
@@ -3938,6 +4260,7 @@ mod desktop_runtime {
       let cli = client.clone();
       let permit_sem = std::sync::Arc::clone(&sem);
       let suffix = bypass_tag.to_string();
+      let missing_target = missing_dialer.get(&node.id).cloned();
       tasks.push(tokio::spawn(async move {
         let _permit = permit_sem.acquire_owned().await;
         let mut final_res: Result<(u64, String), String> = Err("节点连接超时".to_string());
@@ -3974,13 +4297,7 @@ mod desktop_runtime {
                   .get("message")
                   .and_then(|v| v.as_str())
                   .unwrap_or("");
-                final_res = if status.as_u16() == 504 || msg.eq_ignore_ascii_case("Timeout") {
-                  Err("节点连接超时".to_string())
-                } else if !msg.is_empty() {
-                  Err(format!("节点不可用: {msg}"))
-                } else {
-                  Err(format!("节点不可用 (HTTP {})", status.as_u16()))
-                };
+                final_res = Err(classify_delay_error(msg, status.as_u16()));
               }
             }
             Err(err) => {
@@ -3998,6 +4315,11 @@ mod desktop_runtime {
             }
           }
         }
+        if let (Err(err), Some(target)) = (&final_res, &missing_target) {
+          final_res = Err(format!(
+            "中转目标缺失：该节点需经「{target}」中转，但订阅里找不到该节点/分组，已按直连测速。{err}。请重新拉取订阅，或在代理池给它配全局前置线路中转"
+          ));
+        }
         (node_id, label, final_res)
       }));
     }
@@ -4006,6 +4328,18 @@ mod desktop_runtime {
     for t in tasks {
       if let Ok(item) = t.await {
         results.push(item);
+      }
+    }
+    // 整批全失败时把 mihomo 日志尾部关键行附到每条失败原因后面，
+    // 用户悬停徽标就能看到 dial/DNS 的真实报错，不用去翻日志文件。
+    if !results.is_empty() && results.iter().all(|(_, _, r)| r.is_err()) {
+      let tail = mihomo_log_tail(&work_dir);
+      if !tail.is_empty() {
+        for (_, _, r) in results.iter_mut() {
+          if let Err(err) = r {
+            *err = format!("{err}；mihomo日志: {tail}");
+          }
+        }
       }
     }
 
@@ -4043,10 +4377,12 @@ mod desktop_runtime {
     } else {
       None
     };
+    let all_refs: Vec<&SubscriptionNode> = nodes.iter().collect();
+    let deps = collect_dialer_dependencies(&active, &all_refs);
     // 启动失败时按日志点名的节点剔除重试一次，不让单个坏节点拖死整池。
     let mut attempt = 0;
     let results = loop {
-      match run_mihomo_test_batch(app, &bin, &active, bypass_iface.as_deref(), enable_ipv6).await
+      match run_mihomo_test_batch(app, &bin, &active, &deps, bypass_iface.as_deref(), enable_ipv6).await
       {
         Ok(r) => break r,
         Err(err) => {
@@ -4075,7 +4411,7 @@ mod desktop_runtime {
     };
     if bypass_iface.is_some() && results.iter().all(|(_, _, r)| r.is_err()) {
       if let Ok(fallback_results) =
-        run_mihomo_test_batch(app, &bin, &active, None, enable_ipv6).await
+        run_mihomo_test_batch(app, &bin, &active, &deps, None, enable_ipv6).await
       {
         if fallback_results.iter().any(|(_, _, r)| r.is_ok()) {
           dropped.extend(fallback_results);
@@ -4121,6 +4457,7 @@ pub fn get_relay_local_proxy() -> Option<Url> {
 pub async fn probe_node_quality_temp(
   _app: &tauri::AppHandle,
   _node: &SubscriptionNode,
+  _deps: &[&SubscriptionNode],
   _bypass_tun: bool,
   _enable_ipv6: bool,
   _account_timezone: Option<&str>,
@@ -4518,7 +4855,7 @@ default            192.168.1.1        UGScIg                en0
   fn build_mihomo_test_config_injects_interface_controller_and_secret() {
     let nodes = parse_subscription_content("ss://YWVzLTEyOC1nY206cGFzcw@hk.example.com:8388#HK").unwrap();
     let refs: Vec<&SubscriptionNode> = nodes.iter().collect();
-    let built = build_mihomo_test_config(&refs, 19879, "s3cret", Some("en7"), false).unwrap();
+    let built = build_mihomo_test_config(&refs, &[], 19879, "s3cret", Some("en7"), false).unwrap();
     let cfg = &built.config;
     assert_eq!(cfg["external-controller"], json!("127.0.0.1:19879"));
     assert_eq!(cfg["secret"], json!("s3cret"));
@@ -4529,7 +4866,7 @@ default            192.168.1.1        UGScIg                en0
     assert_eq!(cfg["ipv6"], json!(false));
     assert_eq!(built.proxy_names, vec!["HK".to_string()]);
 
-    let built_v6 = build_mihomo_test_config(&refs, 19880, "s3cret", None, true).unwrap();
+    let built_v6 = build_mihomo_test_config(&refs, &[], 19880, "s3cret", None, true).unwrap();
     assert_eq!(built_v6.config["ipv6"], json!(true));
     assert!(built_v6.config["proxies"][0].get("interface-name").is_none());
   }
@@ -4746,5 +5083,88 @@ default            192.168.1.1        UGScIg                en0
     let server0 = &cfg["dns"]["servers"][0];
     assert!(server0.get("address").is_none());
     assert!(server0["type"] == json!("https") || server0["type"] == json!("udp"));
+  }
+
+  #[test]
+  fn dialer_proxy_group_resolves_and_config_keeps_chain() {
+    // 中转机场形态：落地节点 dialer-proxy 指向分组，分组成员是入口节点。
+    let yaml = r#"
+proxies:
+  - name: "入口-香港-1"
+    type: vless
+    server: entry.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: entry.example.com
+  - name: "JP日本高速01|CTCU|0.5x"
+    type: vless
+    server: landing.example.com
+    port: 443
+    uuid: 22222222-2222-3333-4444-555555555555
+    tls: true
+    servername: landing.example.com
+    flow: xtls-rprx-vision
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      short-id: abcd
+    dialer-proxy: 中转组
+proxy-groups:
+  - name: 中转组
+    type: select
+    proxies:
+      - DIRECT
+      - 入口-香港-1
+"#;
+    let nodes = parse_subscription_content(yaml).unwrap();
+    assert_eq!(nodes.len(), 2);
+    let landing = &nodes[1];
+    // 分组已归一到具体入口节点，reality/flow 原样保留
+    assert_eq!(landing.outbound["dialer-proxy"], json!("入口-香港-1"));
+    assert_eq!(
+      landing.outbound["reality-opts"]["public-key"],
+      json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    );
+    assert_eq!(landing.outbound["flow"], json!("xtls-rprx-vision"));
+
+    // 只选落地节点时，依赖收集能把未勾选的入口节点带上
+    let all: Vec<&SubscriptionNode> = nodes.iter().collect();
+    let deps = collect_dialer_dependencies(&[landing], &all);
+    assert_eq!(deps.len(), 1);
+    assert_eq!(deps[0].name, "入口-香港-1");
+
+    // 测速配置：落地节点带 dialer-proxy，依赖节点在 proxies 里，
+    // proxy_names 只含被测节点；节点域名走 DoH 解析
+    let built =
+      build_mihomo_test_config(&[landing], &deps, 19881, "s3cret", None, false).unwrap();
+    assert_eq!(built.proxy_names, vec!["JP日本高速01|CTCU|0.5x".to_string()]);
+    let proxies = built.config["proxies"].as_array().unwrap();
+    assert_eq!(proxies.len(), 2);
+    assert_eq!(proxies[0]["dialer-proxy"], json!("入口-香港-1"));
+    assert_eq!(
+      built.config["dns"]["proxy-server-nameserver"][0],
+      json!("https://dns.alidns.com/dns-query")
+    );
+
+    // 运行时配置：port=0 依赖节点不开 listener，落地节点保留中转链
+    let entries = [(18001, landing, false), (0, deps[0], false)];
+    let built = build_mihomo_config(&entries, None, None, &[], None, false, 19091, "s").unwrap();
+    assert_eq!(built.config["listeners"].as_array().unwrap().len(), 1);
+    assert_eq!(
+      built.config["proxies"][0]["dialer-proxy"],
+      json!("入口-香港-1")
+    );
+  }
+
+  #[test]
+  fn classify_delay_error_categories() {
+    assert!(classify_delay_error("Timeout", 504).contains("连接超时"));
+    assert!(classify_delay_error("dns resolve failed: no such host", 500).contains("DNS解析失败"));
+    assert!(classify_delay_error("dial tcp: connect: connection refused", 500).contains("连接被拒绝"));
+    assert!(classify_delay_error("tls handshake failure", 500).contains("TLS/Reality握手失败"));
+    assert!(classify_delay_error("connection reset by peer", 500).contains("连接被重置"));
+    // 原文保留供排查
+    assert!(classify_delay_error("weird boom", 500).contains("weird boom"));
   }
 }

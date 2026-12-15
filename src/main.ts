@@ -8755,15 +8755,27 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         const cls = result.latencyMs < 300 ? "fast" : result.latencyMs <= 1000 ? "medium" : "slow";
         return `<span class="pool-sub-latency ${cls}" title="${escapeHtml(result.message || `${result.latencyMs}ms`)}">${result.latencyMs}ms</span>${quality}`;
       }
-      const shortErr = /403|451|受限|封锁|拦截/.test(result.message)
-        ? t("受限")
-        : /429|限流/.test(result.message)
-          ? t("限流")
-          : /407|鉴权/.test(result.message)
-            ? t("鉴权")
-            : /\btimeout\b(?!\s*=)|超时/i.test(result.message)
-              ? t("超时")
-              : t("失败");
+      const shortErr = /中转目标缺失/.test(result.message)
+        ? t("中转缺失")
+        : /配置不完整已剔除|启动失败点名/.test(result.message)
+          ? t("已剔除")
+          : /DNS解析失败/.test(result.message)
+            ? t("DNS失败")
+            : /TLS\/Reality握手失败/.test(result.message)
+              ? t("TLS失败")
+              : /连接被拒绝/.test(result.message)
+                ? t("被拒绝")
+                : /连接被重置/.test(result.message)
+                  ? t("被重置")
+                  : /403|451|受限|封锁|拦截/.test(result.message)
+                    ? t("受限")
+                    : /429|限流/.test(result.message)
+                      ? t("限流")
+                      : /407|鉴权/.test(result.message)
+                        ? t("鉴权")
+                        : /\btimeout\b(?!\s*=)|超时/i.test(result.message)
+                          ? t("超时")
+                          : t("失败");
       return `<span class="pool-sub-latency err" title="${escapeHtml(result.message)}">${shortErr}</span>${quality}`;
     };
 
@@ -8785,6 +8797,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ]
       : [];
     const relayBusy = Boolean(ppModal.relaySaving);
+    const subTestResults = Object.values(ppModal.subTestMap ?? {});
+    const subAllFailed =
+      subTestResults.length > 0 && subTestResults.every((r) => !r.ok);
+    const subHasMissingDialer = subTestResults.some((r) =>
+      /中转目标缺失/.test(r.message)
+    );
 
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
@@ -8890,6 +8908,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       ${
                         ppModal.subError
                           ? `<div class="update-error-box pool-sub-error" role="alert">${escapeHtml(tBackend(ppModal.subError))}</div>`
+                          : ""
+                      }
+                      ${
+                        subAllFailed
+                          ? `<div class="update-error-box pool-sub-error" role="alert">${escapeHtml(
+                              subHasMissingDialer
+                                ? t("整池测速全失败，且有节点缺中转目标：这类订阅的落地节点需经中转入口才能连通。先重新拉取订阅（新版会保留订阅自带的中转链）；仍不行就在本页上方开启「全局前置线路代理」，选一个能直连的池/节点作前置中转再测。鼠标悬停节点右侧徽标可看每条失败原因全文。")
+                                : t("整池测速全失败：鼠标悬停节点右侧徽标看失败原因全文（超时/DNS失败/TLS失败/被拒绝）。若多为超时，这类订阅入口可能不可直连，需在上方开启「全局前置线路代理」配一个能直连的池/节点作中转；也可先在官方客户端验证同一订阅能否连通，排除订阅本身失效。")
+                            )}</div>`
                           : ""
                       }
                       ${
