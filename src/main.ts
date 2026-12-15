@@ -10730,21 +10730,36 @@ function aliasmodeStageStatus(acc: AccountRecord): {
   const known = aliasmodeStageKey === key;
   const active = known ? aliasmodeStageActive : null;
   const envName = (acc.aliasmodeProfileName ?? "").trim() || t("未命名环境");
-  const statusText = aliasmodeStageBusy && !known
-    ? t("正在查询环境状态…")
-    : active === null
-      ? t("状态未知")
-      : active
-        ? t("● 运行中")
-        : t("○ 未打开");
   const embed = aliasmodeEmbedState;
+  // 启动被业务错误拦截（云同步待处理等）：环境根本没打开，列表里的 active
+  // 可能是旧状态，标题行必须如实显示启动失败，不能假装「运行中·正在内嵌」。
+  // 内嵌定位失败/Firefox 回退则环境确实在独立窗口运行，状态照旧。
+  const startError =
+    embed?.error && !embed.embedded &&
+    !embed.error.startsWith("内嵌显示失败") &&
+    !embed.error.includes("Firefox 环境不支持内嵌")
+      ? embed.error
+      : "";
+  const statusText = startError
+    ? t("启动失败")
+    : aliasmodeStageBusy && !known
+      ? t("正在查询环境状态…")
+      : active === null
+        ? t("状态未知")
+        : active
+          ? t("● 运行中")
+          : t("○ 未打开");
   const embedText = embed?.embedded
     ? t("已内嵌显示")
     : embed?.poppedOut
       ? t("独立窗口中")
-      : embed?.error
-        ? t("内嵌失败，已回退独立窗口")
-        : t("正在内嵌…");
+      : startError
+        ? startError.includes("云同步")
+          ? t("云同步待处理")
+          : t("见下方原因")
+        : embed?.error
+          ? t("内嵌失败，已回退独立窗口")
+          : t("正在内嵌…");
   return { known, active, envName, statusText, embedText };
 }
 
@@ -10766,19 +10781,27 @@ function renderAliasmodeStageCard(state: ManagerSnapshot, acc: AccountRecord): s
   if (aliasmodeEmbedEnabled(state)) {
     // 按钮与状态已并入账号标题行，这里只留原生窗口覆盖区 + 失败原因/诊断。
     const embed = aliasmodeEmbedState;
+    const stageError =
+      known && aliasmodeStageError && aliasmodeStageError !== embed?.error
+        ? aliasmodeStageError
+        : "";
+    const hasError = Boolean((embed?.error && !embed.embedded) || stageError);
     return `
     <main class="aliasmode-embed-stage">
       <div class="aliasmode-embed-area">
         ${embed?.error && !embed.embedded ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(embed.error))}</div>` : ""}
         ${embed?.detail && !embed.embedded ? `<div class="aliasmode-embed-detail">${escapeHtml(tBackend(embed.detail))}</div>` : ""}
-        ${known && aliasmodeStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(aliasmodeStageError))}</div>` : ""}
+        ${stageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(stageError))}</div>` : ""}
+        ${hasError ? `<div class="cue-stage-actions"><button id="aliasmode-open-main-btn" class="btn primary" type="button" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("打开 AliasMode")}</button></div>` : ""}
         <div class="modal-hint">${embed?.embedded
           ? ""
-          : embed?.error
-            ? tHtml("点标题行「重新嵌入」重试，或在独立窗口里继续使用。")
-            : embed?.poppedOut
-              ? tHtml("环境在独立窗口中运行，点标题行「重新嵌入」收回叠号。")
-              : tHtml("环境窗口内嵌后会显示在这里；没出现时点标题行「重新嵌入」，或在独立窗口里继续使用。")}</div>
+          : embed?.error && !embed.error.startsWith("内嵌显示失败")
+            ? tHtml("在 AliasMode 主窗口解决上面的问题后，回来点标题行「重新嵌入」。")
+            : embed?.error
+              ? tHtml("点标题行「重新嵌入」重试，或在独立窗口里继续使用。")
+              : embed?.poppedOut
+                ? tHtml("环境在独立窗口中运行，点标题行「重新嵌入」收回叠号。")
+                : tHtml("环境窗口内嵌后会显示在这里；没出现时点标题行「重新嵌入」，或在独立窗口里继续使用。")}</div>
       </div>
     </main>
   `;
@@ -10795,6 +10818,7 @@ function renderAliasmodeStageCard(state: ManagerSnapshot, acc: AccountRecord): s
         </div>
         ${known && aliasmodeStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(aliasmodeStageError))}</div>` : ""}
         <div class="cue-stage-actions">
+          ${known && aliasmodeStageError ? `<button id="aliasmode-open-main-btn" class="btn primary" type="button" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("打开 AliasMode")}</button>` : ""}
           <button id="aliasmode-open-btn" class="btn primary" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${active ? tHtml("打开环境窗口") : tHtml("打开环境")}</button>
           <button id="aliasmode-close-btn" class="btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" ${aliasmodeStageBusy ? "disabled" : ""}>${tHtml("关闭环境")}</button>
           <button class="btn" type="button" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}">${tHtml("换运行方式")}</button>
@@ -21901,6 +21925,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         providerId,
         uuid,
       });
+    } catch (err) {
+      aliasmodeStageError = String(err);
+    } finally {
+      aliasmodeStageBusy = false;
+      render();
+    }
+  });
+
+  // 占位区「打开 AliasMode」：复用自动拉起命令，方便去主窗口解决云同步等待处理问题。
+  document.querySelector("#aliasmode-open-main-btn")?.addEventListener("click", async () => {
+    if (aliasmodeStageBusy) return;
+    aliasmodeStageBusy = true;
+    render();
+    try {
+      const st = await invoke<AliasmodeStatus>("aliasmode_ensure_running");
+      if (!st.connected) {
+        aliasmodeStageError = st.message;
+      }
     } catch (err) {
       aliasmodeStageError = String(err);
     } finally {

@@ -50,6 +50,8 @@ const NOT_CONNECTED_HINT: &str =
 const NOT_INSTALLED_HINT: &str =
   "本机未安装 AliasMode。可在设置里点「一键下载安装 AliasMode」（免费开源指纹浏览器，叠号只调用不打包）";
 const PROFILE_GONE_HINT: &str = "绑定的 AliasMode 环境不存在（可能已被删除），请在账号设置里重新绑定环境";
+const SYNC_PENDING_HINT: &str =
+  "该环境有未完成的云同步，请先在 AliasMode 主窗口打开该环境，按提示解决同步冲突后再重试";
 
 /// 校验并规范化 API 基址：只允许 http://127.0.0.1[:port] 或 http://localhost[:port]。
 pub fn normalize_api_base(raw: &str) -> Result<String, String> {
@@ -82,12 +84,67 @@ pub fn normalize_api_base(raw: &str) -> Result<String, String> {
   })
 }
 
+/// 把 AliasMode 的英文业务错误翻成可操作的中文提示；未知错误保留原文，
+/// 方便用户截图反馈时能看到原始信息。顺序有讲究：先判更具体的同步/不存在，
+/// 再判宽泛的 running / sync，避免误映射。
 fn classify_envelope_error(msg: &str) -> String {
   let clean = msg.trim();
-  if clean.to_ascii_lowercase().contains("no such profile") {
+  if clean.is_empty() {
+    return "AliasMode 返回了未知错误".to_string();
+  }
+  let lower = clean.to_ascii_lowercase();
+  let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+  if has(&[
+    "pending cloud synchronization",
+    "pending cloud sync",
+    "cloud synchronization must be resolved",
+    "synchronization must be resolved",
+    "sync conflict",
+    "synchronization conflict",
+  ]) {
+    SYNC_PENDING_HINT.to_string()
+  } else if has(&[
+    "no such profile",
+    "profile not found",
+    "profile does not exist",
+    "profile doesn't exist",
+    "unknown profile",
+    "invalid profile",
+    "user_id not found",
+  ]) {
     PROFILE_GONE_HINT.to_string()
-  } else if clean.is_empty() {
-    "AliasMode 返回了未知错误".to_string()
+  } else if has(&[
+    "already running",
+    "already open",
+    "already started",
+    "is already active",
+  ]) {
+    "该环境已在运行中，可直接在环境窗口里使用；没看到窗口时点「重新嵌入」或到任务栏找 AliasMode 环境窗口"
+      .to_string()
+  } else if has(&["not running", "not active", "is not open", "already closed", "already stopped"]) {
+    "该环境未在运行，无需关闭；需要使用时点「打开环境」或「重新嵌入」".to_string()
+  } else if has(&[
+    "synchronizing",
+    "synchronisation in progress",
+    "synchronization in progress",
+    "sync in progress",
+    "syncing",
+  ]) {
+    "该环境正在云同步，请等 AliasMode 主窗口里同步完成后再重试".to_string()
+  } else if has(&["locked", "in use by", "being used", "another instance", "another device"]) {
+    "该环境正被占用（可能在另一台设备或另一个 AliasMode 窗口打开），请先在那边关闭后再重试"
+      .to_string()
+  } else if has(&[
+    "not signed in",
+    "not logged in",
+    "login required",
+    "sign in required",
+    "unauthorized",
+    "session expired",
+  ]) {
+    "AliasMode 云端登录状态已失效，请先在 AliasMode 主窗口重新登录后再重试".to_string()
+  } else if has(&["proxy"]) && has(&["fail", "error", "invalid", "unreachable", "timeout"]) {
+    format!("该环境的代理连接失败，请在 AliasMode 主窗口检查该环境的代理设置后重试（原文：{clean}）")
   } else {
     format!("AliasMode 返回错误：{clean}")
   }
@@ -132,8 +189,9 @@ async fn call(_api_base: &str, _path: &str, _query: &[(&str, &str)]) -> Result<s
 }
 
 /// 是否连接类失败（连不上 / 超时 / 对面不是 AliasMode 接口）。
-/// 这类失败才触发端口自动发现；业务错误（环境不存在等）不触发。
-fn is_connection_failure(err: &str) -> bool {
+/// 这类失败才触发端口自动发现与「自动拉起后重试 start」；业务错误
+/// （云同步待处理、环境不存在等）重试只会反复撞同一拦截，必须直接报给用户。
+pub fn is_connection_failure(err: &str) -> bool {
   err == NOT_CONNECTED_HINT
     || err.starts_with("连接 AliasMode 失败")
     || err.starts_with("AliasMode 返回了无法识别的内容")
@@ -1142,6 +1200,32 @@ mod tests {
       parse_profile_endpoint(&serde_json::json!({})),
       ProfileEndpoint { debug_port: None, is_firefox: false }
     );
+  }
+
+  #[test]
+  fn envelope_error_chinese_mapping() {
+    // 云同步待处理：用户实测原文，必须翻成可操作中文且不算连接失败（不重试 start）。
+    let sync = classify_envelope_error(
+      "Pending Cloud synchronization must be resolved before reopening",
+    );
+    assert_eq!(sync, SYNC_PENDING_HINT);
+    assert!(!is_connection_failure(&sync));
+    assert_eq!(
+      classify_envelope_error("Sync conflict detected"),
+      SYNC_PENDING_HINT
+    );
+    assert_eq!(classify_envelope_error("No such profile"), PROFILE_GONE_HINT);
+    assert_eq!(classify_envelope_error("profile not found"), PROFILE_GONE_HINT);
+    assert!(classify_envelope_error("Profile already running").contains("已在运行"));
+    assert!(classify_envelope_error("Profile is not running").contains("未在运行"));
+    assert!(classify_envelope_error("Profile is locked").contains("被占用"));
+    assert!(classify_envelope_error("Unauthorized").contains("重新登录"));
+    // 未知错误保留原文。
+    assert_eq!(
+      classify_envelope_error("something unexpected"),
+      "AliasMode 返回错误：something unexpected"
+    );
+    assert_eq!(classify_envelope_error("  "), "AliasMode 返回了未知错误");
   }
 
   #[test]

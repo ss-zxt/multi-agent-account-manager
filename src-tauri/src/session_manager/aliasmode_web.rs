@@ -37,6 +37,26 @@ impl SessionManager {
     crate::aliasmode::ensure_running(&api_base).await
   }
 
+  /// 启动环境：仅连接类失败（AliasMode 没开/端口不对）才自动拉起后重试一次；
+  /// 业务错误（云同步待处理、环境不存在等）直接返回，重试只会反复撞同一拦截。
+  async fn aliasmode_start_with_launch_retry(
+    api_base: &str,
+    profile_id: &str,
+  ) -> Result<(), String> {
+    match crate::aliasmode::start_profile(api_base, profile_id).await {
+      Ok(()) => Ok(()),
+      Err(err) if crate::aliasmode::is_connection_failure(&err) => {
+        let ensured = crate::aliasmode::ensure_running(api_base).await;
+        if ensured.connected {
+          crate::aliasmode::start_profile(api_base, profile_id).await
+        } else {
+          Err(err)
+        }
+      }
+      Err(err) => Err(err),
+    }
+  }
+
   /// 一键下载安装 AliasMode：下载官方安装包到 app data 并打开安装向导。
   pub async fn aliasmode_download_install(
     &self,
@@ -165,15 +185,13 @@ impl SessionManager {
           .unwrap_or_else(|| "环境".to_string()),
       )
     };
-    // HTTP 请求在锁外执行。AliasMode 没开时自动拉起再重试一次。
-    if let Err(err) = crate::aliasmode::start_profile(&api_base, &profile_id).await {
-      let ensured = crate::aliasmode::ensure_running(&api_base).await;
-      if ensured.connected {
-        crate::aliasmode::start_profile(&api_base, &profile_id).await?;
-      } else {
-        return Err(err);
-      }
+    // HTTP 请求在锁外执行。连接失败才自动拉起重试；业务错误写入内嵌状态，
+    // 标题行/占位区据此如实显示失败原因，不再假装「运行中·正在内嵌」。
+    if let Err(err) = Self::aliasmode_start_with_launch_retry(&api_base, &profile_id).await {
+      crate::aliasmode_embed::set_error(&profile_id, err.clone());
+      return Err(err);
     }
+    crate::aliasmode_embed::clear_error(&profile_id);
     // 内嵌显示（Windows+设置开启）：失败不阻断，环境在独立窗口可用。
     let embed_err = self.aliasmode_try_embed(app, &profile_id).await.err();
     let snap = {
@@ -280,7 +298,14 @@ impl SessionManager {
         if endpoint.is_none() || endpoint.is_some_and(|e| e.debug_port.is_none()) {
           if attempt >= 6 && !start_refreshed {
             start_refreshed = true;
-            let _ = crate::aliasmode::start_profile(&api_base, profile_id).await;
+            // start 返回业务错误（云同步待处理等）：环境根本没打开，
+            // 继续轮询找窗口无意义，立即停并把原因写进内嵌状态显示。
+            if let Err(err) = crate::aliasmode::start_profile(&api_base, profile_id).await {
+              if !crate::aliasmode::is_connection_failure(&err) {
+                crate::aliasmode_embed::set_error(profile_id, err.clone());
+                return Err(err);
+              }
+            }
             if crate::aliasmode::cached_endpoint(profile_id)
               .is_some_and(|e| e.is_firefox)
             {
@@ -386,13 +411,10 @@ impl SessionManager {
       return Err("内嵌显示仅支持 Windows".to_string());
     }
     crate::aliasmode_embed::clear_error(&profile_id);
-    if let Err(err) = crate::aliasmode::start_profile(&api_base, &profile_id).await {
-      let ensured = crate::aliasmode::ensure_running(&api_base).await;
-      if ensured.connected {
-        crate::aliasmode::start_profile(&api_base, &profile_id).await?;
-      } else {
-        return Err(err);
-      }
+    if let Err(err) = Self::aliasmode_start_with_launch_retry(&api_base, &profile_id).await {
+      // 启动被业务错误拦截（云同步待处理等）：原因进内嵌状态，前端停轮询如实显示。
+      crate::aliasmode_embed::set_error(&profile_id, err.clone());
+      return Err(err);
     }
     self.aliasmode_try_embed(app, &profile_id).await?;
     Ok(crate::aliasmode_embed::state_for(&profile_id))
@@ -465,11 +487,11 @@ impl SessionManager {
         let app_bg = app.clone();
         tauri::async_runtime::spawn(async move {
           let api_base = mgr.aliasmode_api_base().await;
-          if crate::aliasmode::start_profile(&api_base, &profile_id)
-            .await
-            .is_ok()
-          {
-            let _ = mgr.aliasmode_try_embed(&app_bg, &profile_id).await;
+          match Self::aliasmode_start_with_launch_retry(&api_base, &profile_id).await {
+            Ok(()) => {
+              let _ = mgr.aliasmode_try_embed(&app_bg, &profile_id).await;
+            }
+            Err(err) => crate::aliasmode_embed::set_error(&profile_id, err),
           }
         });
       }
@@ -509,20 +531,11 @@ impl SessionManager {
         let _ = crate::aliasmode::stop_profile(&api_base, &id).await;
       }
       if let Some(id) = target_profile_id {
-        let start_result = match crate::aliasmode::start_profile(&api_base, &id).await {
-          Ok(()) => Ok(()),
-          Err(err) => {
-            // AliasMode 没开时自动拉起再重试一次。
-            let ensured = crate::aliasmode::ensure_running(&api_base).await;
-            if ensured.connected {
-              crate::aliasmode::start_profile(&api_base, &id).await
-            } else {
-              Err(err)
-            }
-          }
-        };
+        // 连接失败才自动拉起重试；业务错误（云同步待处理等）不反复重试 start。
+        let start_result = Self::aliasmode_start_with_launch_retry(&api_base, &id).await;
         match start_result {
           Ok(()) => {
+            crate::aliasmode_embed::clear_error(&id);
             // 内嵌显示：切回保活环境时窗口已收编则布局同步显示，
             // 未收编（首次/曾弹出后重启等）在此收编。失败只提示不阻断。
             if let Err(err) = mgr.aliasmode_try_embed(&app_bg, &id).await {
@@ -535,6 +548,9 @@ impl SessionManager {
             }
           }
           Err(err) => {
+            // 失败原因写进内嵌状态：前端轮询读到 error 即停，标题行显示
+            // 「启动失败·云同步待处理」而非假装运行中，占位区显示完整指引。
+            crate::aliasmode_embed::set_error(&id, err.clone());
             let snap = {
               let mut locked = mgr.inner.lock().await;
               locked.notice = Some(format!("AliasMode 环境启动失败：{err}"));
@@ -718,17 +734,7 @@ impl SessionManager {
   #[cfg(desktop)]
   pub async fn web_console_profile_start(&self, profile_id: &str) -> Result<(), String> {
     let api_base = self.aliasmode_api_base().await;
-    match crate::aliasmode::start_profile(&api_base, profile_id).await {
-      Ok(()) => Ok(()),
-      Err(err) => {
-        let ensured = crate::aliasmode::ensure_running(&api_base).await;
-        if ensured.connected {
-          crate::aliasmode::start_profile(&api_base, profile_id).await
-        } else {
-          Err(err)
-        }
-      }
-    }
+    Self::aliasmode_start_with_launch_retry(&api_base, profile_id).await
   }
 
   #[cfg(desktop)]
